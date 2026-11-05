@@ -793,7 +793,7 @@ func init() {
 	addPostgresProp("client_encoding", "Sets the client-side character set encoding. Spanner only supports UTF-8 encoding.", "UTF8", false, connectionstate.ConvertString)
 	addPostgresProp("timezone", "Sets the default time zone for the connection. This property is currently a no-op.", "UTC", false, connectionstate.ConvertString)
 
-	addPostgresProp("default_transaction_isolation", "The default transaction isolation level. Spanner PostgreSQL dialect supports serializable and repeatable read isolation. Default is serializable.", "serializable", true, func(val string) (string, error) {
+	addPostgresProp("default_transaction_isolation", "The default transaction isolation level. Spanner PostgreSQL dialect supports serializable and repeatable read isolation. Default is the default isolation level of the database.", "", false, func(val string) (string, error) {
 		level, err := parseIsolationLevel(val)
 		if err != nil {
 			return "", status.Errorf(codes.InvalidArgument, "Spanner PostgreSQL only supports serializable or repeatable read isolation: %v", err)
@@ -859,9 +859,6 @@ func createInitialConnectionStateWithDialect(dialect databasepb.DatabaseDialect,
 	state, _ := connectionstate.NewConnectionState(connectionStateType, props, initialValues)
 	if dialect == databasepb.DatabaseDialect_POSTGRESQL {
 		state.AddAlias("transaction_isolation", "isolation_level", true /* readOnly */)
-		if val := propertyIsolationLevel.GetValueOrDefault(state); val == sql.LevelDefault {
-			_ = propertyIsolationLevel.SetValue(state, sql.LevelSerializable, connectionstate.ContextStartup)
-		}
 	}
 	state.SetInErrorTxBehavior(connectionstate.InErrorTxBehaviorAllowCommands)
 	if _, hasVal, _ := propertyDatabaseDialect.GetValue(state); !hasVal && dialect != databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {

@@ -46,8 +46,8 @@ import org.junit.runners.Parameterized.Parameters;
 @RunWith(Parameterized.class)
 public abstract class AbstractSpannerLibTest extends AbstractMockServerTest {
   protected static final String SELECT_DIALECT_SQL =
-      "select option_value from information_schema.database_options"
-          + " where option_name='database_dialect'";
+      "select option_name, option_value from information_schema.database_options"
+          + " where option_name in ('database_dialect', 'default_transaction_isolation')";
 
   public enum LibraryType {
     SHARED,
@@ -70,6 +70,11 @@ public abstract class AbstractSpannerLibTest extends AbstractMockServerTest {
                             StructType.newBuilder()
                                 .addFields(
                                     Field.newBuilder()
+                                        .setName("option_name")
+                                        .setType(Type.newBuilder().setCode(TypeCode.STRING).build())
+                                        .build())
+                                .addFields(
+                                    Field.newBuilder()
                                         .setName("option_value")
                                         .setType(Type.newBuilder().setCode(TypeCode.STRING).build())
                                         .build())
@@ -77,6 +82,7 @@ public abstract class AbstractSpannerLibTest extends AbstractMockServerTest {
                         .build())
                 .addRows(
                     ListValue.newBuilder()
+                        .addValues(Value.newBuilder().setStringValue("database_dialect").build())
                         .addValues(Value.newBuilder().setStringValue("GOOGLE_STANDARD_SQL").build())
                         .build())
                 .build()));

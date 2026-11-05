@@ -274,6 +274,7 @@ type conn struct {
 	resetForRetry bool
 	instance      string
 	database      string
+	dbIsolation   sql.IsolationLevel
 
 	execSingleQuery              func(ctx context.Context, c *spanner.Client, statement spanner.Statement, statementInfo *parser.StatementInfo, bound spanner.TimestampBound, options *ExecOptions) *spanner.RowIterator
 	execSingleQueryTransactional func(ctx context.Context, c *spanner.Client, statement spanner.Statement, statementInfo *parser.StatementInfo, options *ExecOptions) (rowIterator, *spanner.CommitResponse, error)
@@ -360,7 +361,27 @@ func (c *conn) showConnectionVariable(identifier parser.Identifier) (any, bool, 
 	if prop.IsSensitive() {
 		return nil, false, status.Errorf(codes.PermissionDenied, "cannot show sensitive connection property %q", prop.Key())
 	}
+	if prop.Key() == "default_transaction_isolation" {
+		// This property only exists for PostgreSQL. If no value has been set, then the
+		// SHOW statement reports the default isolation level of the database.
+		if value, hasValue, err := prop.GetValue(c.state); err != nil || hasValue {
+			return value, hasValue, err
+		}
+		return sql.LevelDefault, false, nil
+	}
 	return prop.GetValue(c.state)
+}
+
+// effectiveIsolationLevel resolves sql.LevelDefault to the default isolation level of the database.
+// Spanner uses Serializable if the database does not have a default isolation level.
+func (c *conn) effectiveIsolationLevel(level sql.IsolationLevel) sql.IsolationLevel {
+	if level != sql.LevelDefault {
+		return level
+	}
+	if c.dbIsolation != sql.LevelDefault {
+		return c.dbIsolation
+	}
+	return sql.LevelSerializable
 }
 
 func (c *conn) setConnectionVariable(identifier parser.Identifier, value string, local bool, transaction bool, statementScoped bool) error {

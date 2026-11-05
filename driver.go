@@ -696,6 +696,9 @@ type connector struct {
 	adminClientErr error
 	connCount      int32
 	parser         *parser.StatementParser
+	// dbIsolation is the default_transaction_isolation of the database, or
+	// sql.LevelDefault if the database does not have a default.
+	dbIsolation sql.IsolationLevel
 }
 
 func newOrCachedConnector(d *Driver, dsn string) (*connector, error) {
@@ -1122,6 +1125,7 @@ func openDriverConn(ctx context.Context, c *connector) (driver.Conn, error) {
 		logger:                       logger,
 		instance:                     instanceName,
 		database:                     databaseName,
+		dbIsolation:                  c.dbIsolation,
 		state:                        createInitialConnectionStateWithDialect(c.parser.Dialect, connectionStateType, c.initialPropertyValues),
 		execSingleQuery:              queryInSingleUse,
 		execSingleQueryTransactional: queryInNewRWTransaction,
@@ -1200,15 +1204,16 @@ func (c *connector) increaseConnCount(ctx context.Context, databaseName string, 
 		if c.clientErr != nil {
 			return c.clientErr
 		}
-		c.logger.Log(ctx, LevelNotice, "fetching database dialect")
+		c.logger.Log(ctx, LevelNotice, "fetching database dialect and default isolation level")
 		closeClient := func() {
 			c.client.Close()
 			c.client = nil
 		}
-		if dialect, err := determineDialect(ctx, c.client); err != nil {
+		if dialect, dbIsolation, err := determineDatabaseOptions(ctx, c.client); err != nil {
 			closeClient()
 			return err
 		} else {
+			c.dbIsolation = dbIsolation
 			state := c.configuredConnectionStateLocked()
 			// Create a separate statement parser and cache per connector.
 			cacheSize := propertyStatementCacheSize.GetValueOrDefault(state)
@@ -1243,31 +1248,45 @@ func (c *connector) increaseConnCount(ctx context.Context, databaseName string, 
 	return nil
 }
 
-func determineDialect(ctx context.Context, client *spanner.Client) (databasepb.DatabaseDialect, error) {
-	it := client.Single().Query(ctx, spanner.Statement{SQL: "select option_value from information_schema.database_options where option_name='database_dialect'"})
+// determineDatabaseOptions returns the dialect and the default isolation level of the database.
+// The default isolation level is sql.LevelDefault if the database does not have a supported default.
+func determineDatabaseOptions(ctx context.Context, client *spanner.Client) (databasepb.DatabaseDialect, sql.IsolationLevel, error) {
+	it := client.Single().Query(ctx, spanner.Statement{SQL: "select option_name, option_value from information_schema.database_options where option_name in ('database_dialect', 'default_transaction_isolation')"})
 	defer it.Stop()
+	dialect := databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED
+	isolation := sql.LevelDefault
 	for {
-		if row, err := it.Next(); err != nil {
-			return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, err
-		} else {
-			var dialectName string
-			if err := row.Columns(&dialectName); err != nil {
-				return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, err
+		row, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, sql.LevelDefault, err
+		}
+		var name, value string
+		if err := row.Columns(&name, &value); err != nil {
+			return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, sql.LevelDefault, err
+		}
+		switch name {
+		case "database_dialect":
+			d, ok := databasepb.DatabaseDialect_value[value]
+			if !ok {
+				return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, sql.LevelDefault, fmt.Errorf("unknown database dialect: %s", value)
 			}
-			if _, err := it.Next(); !errors.Is(err, iterator.Done) {
-				if err == nil {
-					return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, fmt.Errorf("more than one dialect result returned")
-				} else {
-					return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, err
+			dialect = databasepb.DatabaseDialect(d)
+		case "default_transaction_isolation":
+			// Ignore values that Spanner does not support. This also maps snapshot to repeatable read.
+			if level, err := parseIsolationLevel(value); err == nil {
+				if protoLevel, err := toProtoIsolationLevel(level); err == nil {
+					isolation = toSqlIsolationLevelOrDefault(protoLevel)
 				}
-			}
-			if dialect, ok := databasepb.DatabaseDialect_value[dialectName]; ok {
-				return databasepb.DatabaseDialect(dialect), nil
-			} else {
-				return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, fmt.Errorf("unknown database dialect: %s", dialectName)
 			}
 		}
 	}
+	if dialect == databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
+		return databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED, sql.LevelDefault, iterator.Done
+	}
+	return dialect, isolation, nil
 }
 
 // decreaseConnCount decreases the number of connections that are active and closes the underlying clients if it was the
