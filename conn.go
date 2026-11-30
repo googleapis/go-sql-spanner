@@ -341,16 +341,11 @@ func (c *conn) setCommitResponse(commitResponse *spanner.CommitResponse) {
 }
 
 func (c *conn) LastDDLOperationID() string {
-	if c.state == nil {
-		return ""
-	}
 	return propertyLastDDLOperationID.GetValueOrDefault(c.state)
 }
 
 func (c *conn) setLastDDLOperationID(opID string) {
-	if c.state != nil {
-		_ = propertyLastDDLOperationID.SetValue(c.state, opID, connectionstate.ContextUser)
-	}
+	_ = propertyLastDDLOperationID.SetValue(c.state, opID, connectionstate.ContextUser)
 }
 
 func (c *conn) showConnectionVariable(identifier parser.Identifier) (any, bool, error) {
