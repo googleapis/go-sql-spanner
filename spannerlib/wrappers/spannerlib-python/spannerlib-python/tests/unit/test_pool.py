@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for Pool behavior."""
 import ctypes  # Add this import
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -20,6 +21,8 @@ import pytest
 from google.cloud.spannerlib import Connection, Pool  # type: ignore
 from google.cloud.spannerlib.internal import SpannerLibError  # type: ignore
 from google.cloud.spannerlib.internal.message import Message  # type: ignore
+
+DATABASE = "projects/p/instances/i/databases/d"
 
 # -----------------------------------------------------------------------------
 # Fixtures & Helpers
@@ -107,6 +110,54 @@ class TestPool:
         assert isinstance(pool, Pool)
         assert pool.oid == mock_msg_data["object_id"]
         assert pool.spannerlib == mock_lib_instance
+
+    @pytest.mark.parametrize(
+        "conn_string, expected",
+        [
+            (DATABASE, DATABASE),
+            ("projects/p/instances/i", "projects/p/instances/i"),
+            (f'{DATABASE};credentials_json={{"key":"VALUE"}}', DATABASE),
+            (f"{DATABASE}?credentials=/projects/VALUE.json", DATABASE),
+            (f"{DATABASE};autocommit=true;client_cert_key=VALUE", DATABASE),
+            (
+                f"user:VALUE@localhost:9010/{DATABASE};usePlainText=true",
+                DATABASE,
+            ),
+            (f"user:p/VALUE@x@localhost:9010/{DATABASE}", DATABASE),
+            (
+                f"postgresql://user:VALUE@localhost:5432/{DATABASE}"
+                "?credentials_json=VALUE",
+                DATABASE,
+            ),
+            (
+                "omni.example.com:15000/databases/d;isExperimentalHost=true",
+                "databases/d",
+            ),
+            (f"user:VALUE;x@localhost:9010/{DATABASE}", "<unknown>"),
+            (
+                "user:VALUE?x@omni.example.com:15000/;isExperimentalHost=true",
+                "<unknown>",
+            ),
+            ("user:VALUE@localhost:9010/project/p/instance/i", "<unknown>"),
+        ],
+    )
+    def test_create_pool_log_message(
+        self,
+        caplog,
+        mock_lib_instance,
+        setup_spannerlib_method,
+        conn_string,
+        expected,
+    ):  # pylint: disable=redefined-outer-name
+        """Test the debug message logged when creating a Pool."""
+        setup_spannerlib_method("create_pool")
+
+        with caplog.at_level(logging.DEBUG, logger="google.cloud.spannerlib"):
+            Pool.create_pool(conn_string)
+
+        mock_lib_instance.create_pool.assert_called_once_with(conn_string)
+        assert "VALUE" not in caplog.text
+        assert f"Creating pool for {expected}" in caplog.text
 
     def test_create_pool_lib_error(
         self,
