@@ -195,16 +195,10 @@ type executableCreateDatabaseStatement struct {
 
 func (s *executableCreateDatabaseStatement) execContext(ctx context.Context, c *conn, opts *ExecOptions, args []driver.NamedValue) (driver.Result, error) {
 	instance := fmt.Sprintf("projects/%s/instances/%s", c.connector.connectorConfig.Project, c.connector.connectorConfig.Instance)
-	dialect := c.DatabaseDialect()
-	if c.state != nil {
-		if d := propertyDialect.GetValueOrDefault(c.state); d != databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
-			dialect = d
-		}
-	}
 	request := &databasepb.CreateDatabaseRequest{
 		CreateStatement: s.stmt.Query(),
 		Parent:          instance,
-		DatabaseDialect: dialect,
+		DatabaseDialect: c.createDatabaseDialect(),
 	}
 	op, err := c.adminClient.CreateDatabase(ctx, request)
 	if err != nil {

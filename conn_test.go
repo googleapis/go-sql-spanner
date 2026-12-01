@@ -300,6 +300,65 @@ func TestDatabaseDialect(t *testing.T) {
 	}
 }
 
+func TestCreateDatabaseDialect(t *testing.T) {
+	t.Parallel()
+
+	stateGoogleSQL := createInitialConnectionStateWithDialect(databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL, connectionstate.TypeNonTransactional, nil)
+	statePostgreSQL := createInitialConnectionStateWithDialect(databasepb.DatabaseDialect_POSTGRESQL, connectionstate.TypeTransactional, nil)
+
+	stateGoogleSQLOverridePG := createInitialConnectionStateWithDialect(databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL, connectionstate.TypeNonTransactional, map[string]connectionstate.ConnectionPropertyValue{
+		propertyDialect.Key(): propertyDialect.CreateTypedInitialValue(databasepb.DatabaseDialect_POSTGRESQL),
+	})
+	statePostgreSQLOverrideGoogle := createInitialConnectionStateWithDialect(databasepb.DatabaseDialect_POSTGRESQL, connectionstate.TypeTransactional, map[string]connectionstate.ConnectionPropertyValue{
+		propertyDialect.Key(): propertyDialect.CreateTypedInitialValue(databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL),
+	})
+
+	tests := []struct {
+		name        string
+		conn        *conn
+		wantDialect databasepb.DatabaseDialect
+	}{
+		{
+			name:        "NilConn",
+			conn:        nil,
+			wantDialect: databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED,
+		},
+		{
+			name:        "EmptyConn",
+			conn:        &conn{},
+			wantDialect: databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED,
+		},
+		{
+			name:        "Fallback_GoogleSQL",
+			conn:        &conn{state: stateGoogleSQL},
+			wantDialect: databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL,
+		},
+		{
+			name:        "Fallback_PostgreSQL",
+			conn:        &conn{state: statePostgreSQL},
+			wantDialect: databasepb.DatabaseDialect_POSTGRESQL,
+		},
+		{
+			name:        "Override_GoogleSQL_To_PostgreSQL",
+			conn:        &conn{state: stateGoogleSQLOverridePG},
+			wantDialect: databasepb.DatabaseDialect_POSTGRESQL,
+		},
+		{
+			name:        "Override_PostgreSQL_To_GoogleSQL",
+			conn:        &conn{state: statePostgreSQLOverrideGoogle},
+			wantDialect: databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if g, w := tc.conn.createDatabaseDialect(), tc.wantDialect; g != w {
+				t.Errorf("createDatabaseDialect mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
 func TestLastDDLOperationID(t *testing.T) {
 	t.Parallel()
 

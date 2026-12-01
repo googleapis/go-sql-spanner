@@ -501,6 +501,18 @@ func (c *conn) DatabaseDialect() adminpb.DatabaseDialect {
 	return c.parser.Dialect
 }
 
+// createDatabaseDialect returns the dialect to use for CREATE DATABASE statements,
+// preferring the user-configured `dialect` property and falling back to DatabaseDialect().
+func (c *conn) createDatabaseDialect() adminpb.DatabaseDialect {
+	if c == nil {
+		return adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED
+	}
+	if d := propertyDialect.GetValueOrDefault(c.state); d != adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
+		return d
+	}
+	return c.DatabaseDialect()
+}
+
 func (c *conn) TransactionState() connectionstate.TransactionState {
 	return c.state.TransactionState()
 }
@@ -786,15 +798,9 @@ func (c *conn) execDDL(ctx context.Context, statements ...spanner.Statement) (dr
 			ddlStatements[i] = s.SQL
 		}
 		if c.parser.IsCreateDatabaseStatement(ddlStatements[0]) {
-			dialect := c.DatabaseDialect()
-			if c.state != nil {
-				if d := propertyDialect.GetValueOrDefault(c.state); d != adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
-					dialect = d
-				}
-			}
 			op, err := c.adminClient.CreateDatabase(ctx, &adminpb.CreateDatabaseRequest{
 				CreateStatement: ddlStatements[0],
-				DatabaseDialect: dialect,
+				DatabaseDialect: c.createDatabaseDialect(),
 				Parent:          c.instance,
 				ExtraStatements: ddlStatements[1:],
 			})

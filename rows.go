@@ -97,6 +97,9 @@ func (r *rows) handleRowError(err error) error {
 	if r.handleError != nil {
 		return r.handleError(err)
 	}
+	// Defensive fallback for rows created without handleError (e.g. partitioned
+	// queries or unit tests); resolve the dialect from r.state rather than
+	// duplicating it as a separate field on rows.
 	return checkAndEnrichError(isPostgreSQLState(r.state), err)
 }
 
