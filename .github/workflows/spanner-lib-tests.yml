@@ -153,6 +153,10 @@ jobs:
         run: dotnet build --no-restore -c Release
         working-directory: spannerlib/wrappers/spannerlib-dotnet
         shell: bash
+      - name: .NET gRPC Server Unit Tests
+        working-directory: spannerlib/wrappers/spannerlib-dotnet/spannerlib-dotnet-grpc-tests
+        run: dotnet test --no-build --verbosity normal -c Release
+        shell: bash
       - name: .NET Unit Tests
         working-directory: spannerlib/wrappers/spannerlib-dotnet/spannerlib-dotnet-tests
         run: |

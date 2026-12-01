@@ -14,6 +14,7 @@
 
 using System;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -30,49 +31,113 @@ namespace Google.Cloud.SpannerLib.Grpc;
 
 public sealed class GrpcLibSpanner : ISpannerLib
 {
-    
-    /// <summary>
-    /// Creates a GrpcChannel that uses a Unix domain socket with the given file name.
-    /// </summary>
-    /// <param name="fileName">The file to use for communication</param>
-    /// <returns>A GrpcChannel over a Unix domain socket with the given file name</returns>
-    public static GrpcChannel ForUnixSocket(string fileName)
+    // Attaches the per-session bearer token to every outgoing HTTP/2 request made by the gRPC client.
+    private sealed class BearerAuthHandler(HttpMessageHandler innerHandler, string authToken)
+        : DelegatingHandler(innerHandler)
     {
-        var endpoint = new UnixDomainSocketEndPoint(fileName);
-        return GrpcChannel.ForAddress("http://localhost", new GrpcChannelOptions {
-            HttpHandler = new SocketsHttpHandler {
-                EnableMultipleHttp2Connections = true,
-                ConnectCallback = async (_, cancellationToken) => {
-                    var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                    try {
-                        await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
-                        return new NetworkStream(socket, true);
-                    } catch {
-                        socket.Dispose();
-                        throw;
-                    }
-                }
-            },
-            MaxReceiveMessageSize = null,
-        });
+        private readonly AuthenticationHeaderValue _header = new("Bearer", authToken);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            request.Headers.Authorization = _header;
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    private static GrpcChannel CreateChannel(string targetAddress, SocketsHttpHandler socketsHandler, string? authToken)
+    {
+        HttpMessageHandler httpHandler = socketsHandler;
+        try
+        {
+            if (!string.IsNullOrEmpty(authToken))
+            {
+                httpHandler = new BearerAuthHandler(socketsHandler, authToken);
+            }
+            return GrpcChannel.ForAddress(targetAddress, new GrpcChannelOptions
+            {
+                HttpHandler = httpHandler,
+                DisposeHttpClient = true,
+                MaxReceiveMessageSize = null,
+            });
+        }
+        catch
+        {
+            httpHandler.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
-    /// Creates a GrpcChannel that connects to the given IP address or host name. The GrpcChannel uses a TCP socket for
+    /// Creates an unauthenticated GrpcChannel that uses a Unix domain socket with the given file name.
+    /// When connecting to a managed <see cref="Server"/> instance, prefer calling
+    /// <see cref="Server.StartWithAuth(Server.AddressType)"/> and passing both values to
+    /// <see cref="ForUnixSocket(string, string?)"/>.
+    /// </summary>
+    /// <param name="fileName">The file to use for communication</param>
+    /// <returns>A GrpcChannel over a Unix domain socket with the given file name</returns>
+    public static GrpcChannel ForUnixSocket(string fileName) => ForUnixSocket(fileName, authToken: null);
+
+    /// <summary>
+    /// Creates a GrpcChannel that uses a Unix domain socket with the given file name and optional bearer auth token.
+    /// </summary>
+    /// <param name="fileName">The file to use for communication</param>
+    /// <param name="authToken">Optional bearer token for authenticating with the gRPC server</param>
+    /// <returns>A GrpcChannel over a Unix domain socket with the given file name</returns>
+    public static GrpcChannel ForUnixSocket(string fileName, string? authToken)
+    {
+        var endpoint = new UnixDomainSocketEndPoint(fileName);
+        var socketsHandler = new SocketsHttpHandler {
+            // Never send local sidecar requests or bearer tokens through a system HTTP proxy or redirect.
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            EnableMultipleHttp2Connections = true,
+            ConnectCallback = async (_, cancellationToken) => {
+                var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                try {
+                    await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                    return new NetworkStream(socket, true);
+                } catch {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+        return CreateChannel("http://localhost", socketsHandler, authToken);
+    }
+
+    /// <summary>
+    /// Creates an unauthenticated GrpcChannel that connects to the given IP address or host name. The GrpcChannel uses a TCP socket for
     /// communication. The communication does not use encryption.
+    /// When connecting to a managed <see cref="Server"/> instance, prefer calling
+    /// <see cref="Server.StartWithAuth(Server.AddressType)"/> and passing both values to
+    /// <see cref="ForTcpSocket(string, string?)"/>.
     /// </summary>
     /// <param name="address">The IP address or host name that the channel should connect to</param>
     /// <returns>A GrpcChannel using a TCP socket for communication</returns>
-    public static GrpcChannel ForTcpSocket(string address)
+    public static GrpcChannel ForTcpSocket(string address) => ForTcpSocket(address, authToken: null);
+
+    /// <summary>
+    /// Creates a GrpcChannel that connects to the given IP address or host name with an optional bearer auth token.
+    /// The GrpcChannel uses a TCP socket for communication. The communication does not use encryption, so when
+    /// <paramref name="authToken"/> is provided, <paramref name="address"/> must be a literal loopback host and port.
+    /// </summary>
+    /// <param name="address">The IP address or host name that the channel should connect to</param>
+    /// <param name="authToken">Optional bearer token for authenticating with the gRPC server</param>
+    /// <returns>A GrpcChannel using a TCP socket for communication</returns>
+    public static GrpcChannel ForTcpSocket(string address, string? authToken)
     {
-        return GrpcChannel.ForAddress($"http://{address}", new GrpcChannelOptions
+        if (!string.IsNullOrEmpty(authToken))
         {
-            HttpHandler = new SocketsHttpHandler
-            {
-                EnableMultipleHttp2Connections = true,
-            },
-            MaxReceiveMessageSize = null,
-        });
+            Server.ValidateLoopbackAddress(address);
+        }
+        var socketsHandler = new SocketsHttpHandler
+        {
+            // Never send local sidecar requests or bearer tokens through a system HTTP proxy or redirect.
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            EnableMultipleHttp2Connections = true,
+        };
+        return CreateChannel($"http://{address}", socketsHandler, authToken);
     }
     
     /// <summary>
@@ -104,15 +169,27 @@ public sealed class GrpcLibSpanner : ISpannerLib
     {
         GaxPreconditions.CheckArgument(numChannels > 0, nameof(numChannels), "numChannels must be > 0");
         _server = new Server();
-        var file = _server.Start(addressType: addressType);
         _communicationStyle = communicationStyle;
-
         _channels = new GrpcChannel[numChannels];
         _clients = new V1.SpannerLib.SpannerLibClient[numChannels];
-        for (var i = 0; i < numChannels; i++)
+        try
         {
-            _channels[i] = addressType == Server.AddressType.Tcp ? ForTcpSocket(file) : ForUnixSocket(file);
-            _clients[i] = new V1.SpannerLib.SpannerLibClient(_channels[i]);
+            var (address, authToken) = _server.StartWithAuth(addressType: addressType);
+            for (var i = 0; i < numChannels; i++)
+            {
+                _channels[i] = addressType switch
+                {
+                    Server.AddressType.Tcp => ForTcpSocket(address, authToken),
+                    Server.AddressType.UnixDomainSocket => ForUnixSocket(address, authToken),
+                    _ => throw new ArgumentOutOfRangeException(nameof(addressType), addressType, $"Unsupported address type: {addressType}"),
+                };
+                _clients[i] = new V1.SpannerLib.SpannerLibClient(_channels[i]);
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
