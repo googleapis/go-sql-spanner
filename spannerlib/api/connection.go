@@ -172,7 +172,6 @@ type Connection struct {
 // spannerConn is an internal interface that contains the internal functions that are used by this API.
 // It is implemented by the spannerdriver.conn struct.
 type spannerConn interface {
-	WriteMutations(ctx context.Context, ms []*spanner.Mutation) (*spanner.CommitResponse, error)
 	WriteMutationsWithOptions(ctx context.Context, ms []*spanner.Mutation, requestOptions *spannerpb.RequestOptions) (*spanner.CommitResponse, error)
 	StartBatchDMLWithOptions(options *spannerdriver.ExecOptions) error
 	BeginReadOnlyTransaction(ctx context.Context, options *spannerdriver.ReadOnlyTransactionOptions, close func()) (driver.Tx, error)

@@ -867,20 +867,6 @@ func sum(affected []int64) int64 {
 	return sum
 }
 
-// WriteMutations is not part of the public API of the database/sql driver.
-// It is exported for internal reasons, and may receive breaking changes without prior notice.
-//
-// WriteMutations writes mutations using this connection. The mutations are either buffered in the current transaction,
-// or written directly to Spanner using a new read/write transaction if the connection does not have a transaction.
-//
-// The function returns an error if the connection currently has a read-only transaction.
-//
-// The returned CommitResponse is nil if the connection currently has a transaction, as the mutations will only be
-// applied to Spanner when the transaction commits.
-func (c *conn) WriteMutations(ctx context.Context, ms []*spanner.Mutation) (*spanner.CommitResponse, error) {
-	return c.WriteMutationsWithOptions(ctx, ms, nil)
-}
-
 // WriteMutationsWithOptions is not part of the public API of the database/sql driver.
 // It is exported for internal reasons, and may receive breaking changes without prior notice.
 //
@@ -889,6 +875,11 @@ func (c *conn) WriteMutations(ctx context.Context, ms []*spanner.Mutation) (*spa
 // a new read/write transaction if the connection does not have a transaction.
 // When called inside a transaction before any statement has activated it on Spanner, non-empty
 // TransactionTag and Priority apply to the transaction; once activated, transaction options are fixed.
+//
+// The function returns an error if the connection currently has a read-only transaction.
+//
+// The returned CommitResponse is nil if the connection currently has a transaction, as the mutations will only be
+// applied to Spanner when the transaction commits.
 func (c *conn) WriteMutationsWithOptions(ctx context.Context, ms []*spanner.Mutation, requestOptions *spannerpb.RequestOptions) (*spanner.CommitResponse, error) {
 	if c.inTransaction() {
 		if err := c.checkInErrorTxState(nil); err != nil {
