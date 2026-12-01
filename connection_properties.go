@@ -761,7 +761,7 @@ var propertyDatabaseDialect = createReadOnlyConnectionProperty(
 	databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED,
 	false,
 	nil,
-	connectionstate.ContextUser,
+	connectionstate.ContextStartup,
 )
 var propertyLastDDLOperationID = createReadOnlyConnectionProperty(
 	"last_ddl_operation_id",
@@ -784,8 +784,8 @@ func init() {
 	}
 
 	addReadOnlyPostgresProp := func(name, description, defaultValue string) {
-		converter := connectionstate.CreateReadOnlyConverter[string](name)
-		addPostgresProp(name, description, defaultValue, true, converter)
+		prop := connectionstate.CreateReadOnlyConnectionProperty(name, description, defaultValue, true, nil, connectionstate.ContextStartup)
+		postgresProperties[prop.Key()] = prop
 	}
 
 	addPostgresProp("application_name", "Sets the application name to be reported in statistics and logs. This property is currently a no-op.", "", false, connectionstate.ConvertString)
@@ -820,8 +820,9 @@ func init() {
 }
 
 func createReadOnlyConnectionProperty[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context connectionstate.Context) *connectionstate.TypedConnectionProperty[T] {
-	converter := connectionstate.CreateReadOnlyConverter[T](name)
-	return createConnectionProperty(name, description, defaultValue, hasDefaultValue, validValues, context, converter)
+	prop := connectionstate.CreateReadOnlyConnectionProperty(name, description, defaultValue, hasDefaultValue, validValues, context)
+	connectionProperties[prop.Key()] = prop
+	return prop
 }
 
 func createConnectionProperty[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context connectionstate.Context, converter func(value string) (T, error)) *connectionstate.TypedConnectionProperty[T] {
