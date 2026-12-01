@@ -119,6 +119,8 @@ class TestPool:
             (f'{DATABASE};credentials_json={{"key":"VALUE"}}', DATABASE),
             (f"{DATABASE}?credentials=/projects/VALUE.json", DATABASE),
             (f"{DATABASE};autocommit=true;client_cert_key=VALUE", DATABASE),
+            (f'{DATABASE}|credentials_json={{"key":"VALUE"}}', DATABASE),
+            (f"{DATABASE}|credentials=/databases/value", DATABASE),
             (
                 f"user:VALUE@localhost:9010/{DATABASE};usePlainText=true",
                 DATABASE,
