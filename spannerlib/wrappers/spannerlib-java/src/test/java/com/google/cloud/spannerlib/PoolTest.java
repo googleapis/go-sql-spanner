@@ -52,4 +52,16 @@ public class PoolTest extends AbstractSpannerLibTest {
         assertThrows(SpannerLibException.class, () -> Pool.createPool(library, dsn));
     assertEquals(Code.PERMISSION_DENIED.getNumber(), exception.getStatus().getCode());
   }
+
+  @Test
+  public void testCreatePoolIncludesNonAsciiDatabaseNameInError() {
+    String databaseName = "d-\u00fc\u65e5\u672c";
+    String dsn =
+        String.format(
+            "localhost:%d/projects/p/instances/i/databases/%s?usePlainText=true",
+            getPort(), databaseName);
+    SpannerLibException exception =
+        assertThrows(SpannerLibException.class, () -> Pool.createPool(library, dsn));
+    assertTrue(exception.getMessage(), exception.getMessage().contains(databaseName));
+  }
 }
