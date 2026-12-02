@@ -99,12 +99,23 @@ func (s *stmt) CheckNamedValue(value *driver.NamedValue) error {
 }
 
 func prepareSpannerStmt(state *connectionstate.ConnectionState, parser *parser.StatementParser, q string, args []driver.NamedValue) (spanner.Statement, error) {
-	q, names, namesToIndex, err := parser.ParseParameters(q)
+	parsedQuery, names, namesToIndex, err := parser.ParseParameters(q)
 	if err != nil {
 		return spanner.Statement{}, err
 	}
-	ss := spanner.NewStatement(q)
+	ss := spanner.NewStatement(parsedQuery)
 	typedStrings := propertySendTypedStrings.GetValueOrDefault(state)
+	// ParseParameters rewrites ? and @name to $n for PostgreSQL, so only
+	// parameterized SQL written with $n comes back unchanged. With ? and @name an
+	// unnamed argument may replace a named one, and callers can depend on that.
+	usesDollarParams := parser.Dialect == databasepb.DatabaseDialect_POSTGRESQL && len(names) > 0 && parsedQuery == q
+	var inQuery map[string]bool
+	if usesDollarParams {
+		inQuery = make(map[string]bool, len(names))
+		for _, queryName := range names {
+			inQuery[queryName] = true
+		}
+	}
 	for i, v := range args {
 		value := v.Value
 		name := args[i].Name
@@ -143,7 +154,15 @@ func prepareSpannerStmt(state *connectionstate.ConnectionState, parser *parser.S
 				}
 			}
 		}
-		if name == "" && len(names) > i {
+		if name == "" && usesDollarParams {
+			// The n-th argument is $n. v.Ordinal may be zero in argument lists
+			// built outside database/sql.
+			candidate := "p" + strconv.Itoa(i+1)
+			// An earlier named argument for this $n wins.
+			if _, assigned := ss.Params[candidate]; inQuery[candidate] && !assigned {
+				name = candidate
+			}
+		} else if name == "" && len(names) > i {
 			name = names[i]
 		} else if index, ok := namesToIndex[name]; ok {
 			name = "p" + strconv.Itoa(index)
@@ -170,6 +189,20 @@ func prepareSpannerStmt(state *connectionstate.ConnectionState, parser *parser.S
 		}
 	}
 	return ss, nil
+}
+
+// numInput returns len(names), or -1 for a PostgreSQL statement with a gap in
+// its $n parameters, such as $1 and $3, so that database/sql accepts both three
+// positional and two named arguments.
+func numInput(dialect databasepb.DatabaseDialect, names []string) int {
+	if dialect == databasepb.DatabaseDialect_POSTGRESQL {
+		for _, name := range names {
+			if n, err := strconv.Atoi(strings.TrimPrefix(name, "p")); err == nil && n > len(names) {
+				return -1
+			}
+		}
+	}
+	return len(names)
 }
 
 func convertParam(v driver.Value, typedStrings bool) driver.Value {

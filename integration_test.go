@@ -2498,6 +2498,20 @@ func TestPostgreSQL(t *testing.T) {
 	if err := row.Scan(&val); err != nil {
 		t.Fatalf("failed to scan row: %v", err)
 	}
+	if g, w := val, "One"; g != w {
+		t.Fatalf("value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// Regression test for https://github.com/googleapis/go-sql-spanner/issues/738.
+	if _, err = db.ExecContext(ctx, "UPDATE test SET value = $2 WHERE id = $1", 1, "Two"); err != nil {
+		t.Fatalf("failed to update row: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, "select value from test where id = $1", 1).Scan(&val); err != nil {
+		t.Fatalf("failed to scan updated row: %v", err)
+	}
+	if g, w := val, "Two"; g != w {
+		t.Fatalf("updated value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
 }
 
 func insertRandomSingers(ctx context.Context, db *sql.DB) (err error) {

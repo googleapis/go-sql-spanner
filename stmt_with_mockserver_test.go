@@ -445,11 +445,11 @@ func TestPositionalParametersWithGoogleSQL(t *testing.T) {
 			wantParams: map[string]string{"p1": "1", "p2": "One", "p3": "random-value"},
 		},
 		{
-			name:    "missing_param",
-			params:  []any{"One"},
-			input:   "insert into my_table (id, value) values (?, ?)",
-			wantSQL: "insert into my_table (id, value) values (@p1, @p2)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"",
+			name:        "missing_param",
+			params:      []any{"One"},
+			input:       "insert into my_table (id, value) values (?, ?)",
+			wantSQL:     "insert into my_table (id, value) values (@p1, @p2)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
 			name:       "too_many_values",
@@ -566,16 +566,16 @@ func TestNamedParametersWithGoogleSQL(t *testing.T) {
 			wantParams: map[string]string{"id": "1", "value": "One", "key": "random-value"},
 		},
 		{
-			name:    "missing_id",
-			params:  []any{sql.Named("value", "One")},
-			input:   "insert into my_table (id, value) values (@id, @value)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @id\"",
+			name:        "missing_id",
+			params:      []any{sql.Named("value", "One")},
+			input:       "insert into my_table (id, value) values (@id, @value)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @id\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
-			name:    "missing_value",
-			params:  []any{sql.Named("id", 1)},
-			input:   "insert into my_table (id, value) values (@id, @value)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @value\"",
+			name:        "missing_value",
+			params:      []any{sql.Named("id", 1)},
+			input:       "insert into my_table (id, value) values (@id, @value)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @value\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
 			name:       "too_many_values",
@@ -638,11 +638,54 @@ func TestIndexedParametersWithPG(t *testing.T) {
 			input:      "insert into my_table (id, initial_value, current_value, generation) values ($1, $2, $2, $1)",
 			wantParams: map[string]string{"p1": "1", "p2": "One"},
 		},
+		// Regression tests for https://github.com/googleapis/go-sql-spanner/issues/738.
 		{
 			name:       "input_out_of_order",
 			params:     []any{"One", 1},
 			input:      "insert into my_table (id, value) values ($2, $1)",
-			wantParams: map[string]string{"p2": "One", "p1": "1"},
+			wantParams: map[string]string{"p1": "One", "p2": "1"},
+		},
+		{
+			name:       "input_out_of_order_with_casts",
+			params:     []any{"Hello World from Spanner PostgreSQL", 42},
+			input:      "SELECT $2::integer as number, $1::varchar as message",
+			wantParams: map[string]string{"p1": "Hello World from Spanner PostgreSQL", "p2": "42"},
+		},
+		{
+			name:       "gap",
+			params:     []any{"A", "B", "C"},
+			input:      "insert into my_table (id, value) values ($1, $3)",
+			wantParams: map[string]string{"p1": "A", "p3": "C"},
+		},
+		{
+			name:       "gap_named",
+			params:     []any{sql.Named("p1", "A"), sql.Named("p3", "C")},
+			input:      "insert into my_table (id, value) values ($1, $3)",
+			wantParams: map[string]string{"p1": "A", "p3": "C"},
+		},
+		{
+			name:    "gap_missing_value",
+			params:  []any{"A", "C"},
+			input:   "insert into my_table (id, value) values ($1, $3)",
+			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p3\"",
+		},
+		{
+			name:       "exec_options_before_arguments",
+			params:     []any{ExecOptions{}, "One", 1},
+			input:      "insert into my_table (id, value) values ($2, $1)",
+			wantParams: map[string]string{"p1": "One", "p2": "1"},
+		},
+		{
+			name:    "mixed_named_and_unnamed_missing_value",
+			params:  []any{sql.Named("p2", "named"), "unnamed"},
+			input:   "insert into my_table (id, value) values ($2, $1)",
+			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p1\"",
+		},
+		{
+			name:       "unnamed_does_not_replace_named",
+			params:     []any{sql.Named("p3", "named"), sql.Named("p1", "A"), "unnamed"},
+			input:      "insert into my_table (id, value) values ($1, $3)",
+			wantParams: map[string]string{"p1": "A", "p3": "named"},
 		},
 		{
 			name:       "input_out_of_order_named",
@@ -657,10 +700,10 @@ func TestIndexedParametersWithPG(t *testing.T) {
 			wantParams: map[string]string{"p1": "1", "p2": "One", "p3": "random-value"},
 		},
 		{
-			name:    "missing_param",
-			params:  []any{1},
-			input:   "insert into my_table (id, value) values ($1, $2)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"",
+			name:        "missing_param",
+			params:      []any{1},
+			input:       "insert into my_table (id, value) values ($1, $2)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
 			name:        "too_many_values",
@@ -670,16 +713,16 @@ func TestIndexedParametersWithPG(t *testing.T) {
 			wantExecErr: []string{"", "sql: expected 2 arguments, got 3"},
 		},
 		{
-			name:    "missing_id",
-			params:  []any{sql.Named("p2", "One")},
-			input:   "insert into my_table (id, value) values ($1, $2)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p1\"",
+			name:        "missing_id",
+			params:      []any{sql.Named("p2", "One")},
+			input:       "insert into my_table (id, value) values ($1, $2)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p1\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
-			name:    "missing_value",
-			params:  []any{sql.Named("p1", 1)},
-			input:   "insert into my_table (id, value) values ($1, $2)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"",
+			name:        "missing_value",
+			params:      []any{sql.Named("p1", 1)},
+			input:       "insert into my_table (id, value) values ($1, $2)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
 			name:    "mixed_indexed_and_positional",
@@ -786,17 +829,17 @@ func TestNamedParametersWithPG(t *testing.T) {
 			wantParams: map[string]string{"p1": "1", "p2": "One", "p3": "random-value"},
 		},
 		{
-			name:    "missing_id",
-			params:  []any{sql.Named("value", "One")},
-			input:   "insert into my_table (id, value) values (@id, @value)",
-			wantSQL: "insert into my_table (id, value) values ($1, $2)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @id\"",
+			name:        "missing_id",
+			params:      []any{sql.Named("value", "One")},
+			input:       "insert into my_table (id, value) values (@id, @value)",
+			wantSQL:     "insert into my_table (id, value) values ($1, $2)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @id\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
-			name:    "missing_value",
-			params:  []any{sql.Named("id", 1)},
-			input:   "insert into my_table (id, value) values (@id, @value)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @value\"",
+			name:        "missing_value",
+			params:      []any{sql.Named("id", 1)},
+			input:       "insert into my_table (id, value) values (@id, @value)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @value\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
 			name:    "too_many_values",
@@ -806,6 +849,16 @@ func TestNamedParametersWithPG(t *testing.T) {
 			// Parameter values that are not matched to anything in the SQL string are not
 			// translated to a PostgreSQL-style parameter name.
 			wantParams:  map[string]string{"p1": "1", "p2": "One", "key": "random-value"},
+			wantExecErr: []string{"", "sql: expected 2 arguments, got 3"},
+		},
+		// An unnamed argument replaces a named one here. The fix for
+		// https://github.com/googleapis/go-sql-spanner/issues/738 applies to $n only.
+		{
+			name:        "unnamed_replaces_named",
+			params:      []any{sql.Named("b", "named"), "positional", sql.Named("a", "first")},
+			input:       "insert into my_table (id, value) values (@a, @b)",
+			wantSQL:     "insert into my_table (id, value) values ($1, $2)",
+			wantParams:  map[string]string{"p1": "first", "p2": "positional"},
 			wantExecErr: []string{"", "sql: expected 2 arguments, got 3"},
 		},
 		{
@@ -864,11 +917,11 @@ func TestPositionalParametersWithPG(t *testing.T) {
 			wantParams: map[string]string{"p1": "1", "p2": "One", "p3": "random-value"},
 		},
 		{
-			name:    "missing_param",
-			params:  []any{"One"},
-			input:   "insert into my_table (id, value) values (?, ?)",
-			wantSQL: "insert into my_table (id, value) values ($1, $2)",
-			wantErr: "spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"",
+			name:        "missing_param",
+			params:      []any{"One"},
+			input:       "insert into my_table (id, value) values (?, ?)",
+			wantSQL:     "insert into my_table (id, value) values ($1, $2)",
+			wantExecErr: []string{"spanner: code = \"InvalidArgument\", desc = \"missing value for query parameter @p2\"", "sql: expected 2 arguments, got 1"},
 		},
 		{
 			name:        "too_many_values",
@@ -876,6 +929,16 @@ func TestPositionalParametersWithPG(t *testing.T) {
 			input:       "insert into my_table (id, value) values (?, ?)",
 			wantSQL:     "insert into my_table (id, value) values ($1, $2)",
 			wantParams:  map[string]string{"p1": "1", "p2": "One"},
+			wantExecErr: []string{"", "sql: expected 2 arguments, got 3"},
+		},
+		// An unnamed argument replaces a named one here. The fix for
+		// https://github.com/googleapis/go-sql-spanner/issues/738 applies to $n only.
+		{
+			name:        "unnamed_replaces_named",
+			params:      []any{sql.Named("p2", "named"), "positional", sql.Named("p1", "first")},
+			input:       "insert into my_table (id, value) values (?, ?)",
+			wantSQL:     "insert into my_table (id, value) values ($1, $2)",
+			wantParams:  map[string]string{"p1": "first", "p2": "positional"},
 			wantExecErr: []string{"", "sql: expected 2 arguments, got 3"},
 		},
 		{
@@ -953,6 +1016,8 @@ func executeParamTest(t *testing.T, test paramTest, server *testutil.MockedSpann
 	}
 	for i, testExecFunc := range testExecFuncs {
 		err := testExecFunc()
+		// Drain before any check, so that no run sees the requests of an earlier one.
+		requests := server.TestSpanner.DrainRequestsFromServer()
 		wantErr := test.wantErrOrExecErr(i)
 		if err != nil {
 			if wantErr == "" {
@@ -961,13 +1026,12 @@ func executeParamTest(t *testing.T, test paramTest, server *testutil.MockedSpann
 				if g, w := err.Error(), wantErr; !matchExpectedErr(g, w) {
 					t.Fatalf("error mismatch\nGot:  %v\nWant: %v", g, w)
 				}
-				return
+				continue
 			}
 		} else if wantErr != "" {
 			t.Fatalf("missing expected error: %v", wantErr)
 		}
 
-		requests := server.TestSpanner.DrainRequestsFromServer()
 		executeRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
 		if g, w := len(executeRequests), 1; g != w {
 			t.Fatalf("number of execute requests mismatch\n Got: %v\nWant: %v", g, w)
