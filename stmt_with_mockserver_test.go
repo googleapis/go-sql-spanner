@@ -1533,3 +1533,142 @@ func TestPreparedStatement_ExecOptions_DirectedReadNotMutatedByRWTransaction(t *
 		t.Errorf("DirectedReadOptions mismatch on follow-up execution (-want +got):\n%s", diff)
 	}
 }
+
+func TestPreparedStatement_ExecOptions_TooFewArgsAndNamedValidationCleanup(t *testing.T) {
+	t.Parallel()
+
+	sensitiveOpts := ExecOptions{
+		PropertyValues: []PropertyValue{
+			CreatePropertyValue("credentials_json", `{"private_key":"secret"}`),
+		},
+	}
+
+	tests := []struct {
+		name         string
+		query        string
+		isExec       bool
+		failArgs     []any
+		wantErr      string
+		followUpArgs []any
+	}{
+		{
+			name:         "too few arguments on QueryContext",
+			query:        "SELECT value FROM test WHERE id=@id",
+			failArgs:     []any{ExecOptions{QueryOptions: spanner.QueryOptions{RequestTag: "too_few_args_tag"}}},
+			wantErr:      "sql: expected 1 arguments, got 0",
+			followUpArgs: []any{int64(1)},
+		},
+		{
+			name:         "named arg validation failure with RequestTag on QueryContext",
+			query:        "SELECT value FROM test WHERE id=@id",
+			failArgs:     []any{ExecOptions{QueryOptions: spanner.QueryOptions{RequestTag: "invalid_named_tag"}}, sql.Named("_id", int64(1))},
+			wantErr:      `name "_id" does not begin with a letter`,
+			followUpArgs: []any{sql.Named("id", int64(1))},
+		},
+		{
+			name:         "named arg validation failure with sensitive PropertyValues on QueryContext",
+			query:        "SELECT value FROM test WHERE id=@id",
+			failArgs:     []any{sensitiveOpts, sql.Named("_id", int64(1))},
+			wantErr:      `name "_id" does not begin with a letter`,
+			followUpArgs: []any{sql.Named("id", int64(1))},
+		},
+		{
+			name:         "zero-argument follow-up after named arg validation failure on QueryContext",
+			query:        testutil.SelectFooFromBar,
+			failArgs:     []any{sensitiveOpts, sql.Named("_id", int64(1))},
+			wantErr:      `name "_id" does not begin with a letter`,
+			followUpArgs: nil,
+		},
+		{
+			name:         "too few arguments on ExecContext",
+			query:        "UPDATE test SET value=@value WHERE id=@id",
+			isExec:       true,
+			failArgs:     []any{ExecOptions{QueryOptions: spanner.QueryOptions{RequestTag: "dml_too_few_tag"}}, "bar"},
+			wantErr:      "sql: expected 2 arguments, got 1",
+			followUpArgs: []any{"bar", int64(1)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			db, server, teardown := setupTestDBConnection(t)
+			defer teardown()
+			ctx := context.Background()
+
+			if err := server.TestSpanner.PutStatementResult(
+				"SELECT value FROM test WHERE id=@id",
+				&testutil.StatementResult{
+					Type:      testutil.StatementResultResultSet,
+					ResultSet: testutil.CreateSelect1ResultSet(),
+				},
+			); err != nil {
+				t.Fatalf("PutStatementResult(SELECT) failed: %v", err)
+			}
+			if err := server.TestSpanner.PutStatementResult(
+				"UPDATE test SET value=@value WHERE id=@id",
+				&testutil.StatementResult{
+					Type:        testutil.StatementResultUpdateCount,
+					UpdateCount: 1,
+				},
+			); err != nil {
+				t.Fatalf("PutStatementResult(UPDATE) failed: %v", err)
+			}
+
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatalf("failed to open connection: %v", err)
+			}
+			defer silentClose(conn)
+
+			stmt, err := conn.PrepareContext(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("PrepareContext failed: %v", err)
+			}
+			defer silentClose(stmt)
+
+			if tc.isExec {
+				_, err = stmt.ExecContext(ctx, tc.failArgs...)
+			} else {
+				var failRows *sql.Rows
+				failRows, err = stmt.QueryContext(ctx, tc.failArgs...)
+				if failRows != nil {
+					_ = failRows.Close()
+				}
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error mismatch\nGot:  %q\nWant substring: %q", err.Error(), tc.wantErr)
+			}
+
+			if tc.isExec {
+				if _, err := stmt.ExecContext(ctx, tc.followUpArgs...); err != nil {
+					t.Fatalf("follow-up ExecContext failed: %v", err)
+				}
+			} else {
+				rows, err := stmt.QueryContext(ctx, tc.followUpArgs...)
+				if err != nil {
+					t.Fatalf("follow-up QueryContext failed: %v", err)
+				}
+				if !rows.Next() {
+					_ = rows.Close()
+					t.Fatalf("expected row on follow-up QueryContext, got none (err=%v)", rows.Err())
+				}
+				_ = rows.Close()
+			}
+
+			requests := server.TestSpanner.DrainRequestsFromServer()
+			executeRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+			if g, w := len(executeRequests), 1; g != w {
+				t.Fatalf("number of execute requests mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			req := executeRequests[0].(*spannerpb.ExecuteSqlRequest)
+			if g, w := req.RequestOptions.GetRequestTag(), ""; g != w {
+				t.Errorf("request tag mismatch\nGot:  %q\nWant: %q", g, w)
+			}
+		})
+	}
+}
