@@ -62,9 +62,8 @@ type checksumRowIterator struct {
 	// hash contains the current hash for the results that have been
 	// seen. It is calculated as a SHA256 checksum over all rows that so far
 	// have been returned.
-	hash       hash.Hash
-	int32Buf   [4]byte
-	float64Buf [8]byte
+	hash    hash.Hash
+	scratch [9]byte
 
 	// errIndex and err indicate any error and the index in the result set
 	// where the error occurred.
@@ -134,58 +133,87 @@ func (it *checksumRowIterator) updateChecksum(hash hash.Hash, row *spanner.Row) 
 	return nil
 }
 
+// Every value is hashed as a kind byte followed by its payload, and lists and
+// structs also carry their element count. Without the kind byte, NULL and false
+// hash alike, and without the count, the elements of adjacent lists run
+// together; in both cases a changed result could pass the retry check.
+const (
+	kindUnset byte = iota
+	kindNull
+	kindFalse
+	kindTrue
+	kindNumber
+	kindString
+	kindList
+	kindStruct
+)
+
 func (it *checksumRowIterator) hashValue(value *structpb.Value, digest hash.Hash) {
 	switch value.GetKind().(type) {
 	case *structpb.Value_StringValue:
-		digest.Write(intToByte(it.int32Buf, len(value.GetStringValue())))
+		it.writeKindAndLen(digest, kindString, len(value.GetStringValue()))
 		digest.Write([]byte(value.GetStringValue()))
 	case *structpb.Value_NullValue:
-		digest.Write([]byte{0})
+		it.writeKind(digest, kindNull)
 	case *structpb.Value_NumberValue:
-		digest.Write(float64ToByte(it.float64Buf, value.GetNumberValue()))
+		it.scratch[0] = kindNumber
+		binary.BigEndian.PutUint64(it.scratch[1:9], math.Float64bits(value.GetNumberValue()))
+		digest.Write(it.scratch[:9])
 	case *structpb.Value_BoolValue:
+		kind := kindFalse
 		if value.GetBoolValue() {
-			digest.Write([]byte{1})
-		} else {
-			digest.Write([]byte{0})
+			kind = kindTrue
 		}
+		it.writeKind(digest, kind)
 	case *structpb.Value_StructValue:
 		fields := make([]string, 0, len(value.GetStructValue().Fields))
 		for field := range value.GetStructValue().Fields {
 			fields = append(fields, field)
 		}
 		sort.Strings(fields)
+		it.writeKindAndLen(digest, kindStruct, len(fields))
 		for _, field := range fields {
-			digest.Write(intToByte(it.int32Buf, len(field)))
+			it.writeKindAndLen(digest, kindString, len(field))
 			digest.Write([]byte(field))
 			it.hashValue(value.GetStructValue().Fields[field], digest)
 		}
 	case *structpb.Value_ListValue:
+		it.writeKindAndLen(digest, kindList, len(value.GetListValue().GetValues()))
 		for _, v := range value.GetListValue().GetValues() {
 			it.hashValue(v, digest)
 		}
+	default:
+		it.writeKind(digest, kindUnset)
 	}
 }
 
-func intToByte(buf [4]byte, v int) []byte {
-	binary.BigEndian.PutUint32(buf[:], uint32(v))
-	return buf[:]
+func (it *checksumRowIterator) writeKind(digest hash.Hash, kind byte) {
+	it.scratch[0] = kind
+	digest.Write(it.scratch[:1])
 }
 
-func float64ToByte(buf [8]byte, f float64) []byte {
-	binary.BigEndian.PutUint64(buf[:], math.Float64bits(f))
-	return buf[:]
+func (it *checksumRowIterator) writeKindAndLen(digest hash.Hash, kind byte, n int) {
+	it.scratch[0] = kind
+	binary.BigEndian.PutUint32(it.scratch[1:5], uint32(n))
+	digest.Write(it.scratch[:5])
+}
+
+func (it *checksumRowIterator) writeUint32(digest hash.Hash, n int) {
+	binary.BigEndian.PutUint32(it.scratch[:4], uint32(n))
+	digest.Write(it.scratch[:4])
 }
 
 // createMetadataChecksum calculates the checksum of the metadata of a result.
-// Only the column names and types are included in the checksum. Any transaction
-// metadata is not included.
+// Only the column count, names and top-level type codes are included; any
+// transaction metadata is not. Rows are hashed into the same digest, so the
+// leading count marks where the columns end.
 func (it *checksumRowIterator) createMetadataChecksum(metadata *sppb.ResultSetMetadata) (hash.Hash, error) {
 	digest := sha256.New()
+	it.writeUint32(digest, len(metadata.RowType.Fields))
 	for _, field := range metadata.RowType.Fields {
-		digest.Write(intToByte(it.int32Buf, len(field.Name)))
+		it.writeUint32(digest, len(field.Name))
 		digest.Write([]byte(field.Name))
-		digest.Write(intToByte(it.int32Buf, int(field.Type.Code.Number())))
+		it.writeUint32(digest, int(field.Type.Code.Number()))
 	}
 	return digest, nil
 }
