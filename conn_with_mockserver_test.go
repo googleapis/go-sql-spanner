@@ -1315,14 +1315,24 @@ func TestSetAndShowIsolationLevel(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Isolation level should start with 'Default'.
+	// Isolation level should start with 'Serializable' (the resolved database default) when queried via SHOW,
+	// while the connection's configured IsolationLevel() remains LevelDefault (ISOLATION_LEVEL_UNSPECIFIED on the wire).
 	row := conn.QueryRowContext(ctx, "show variable isolation_level")
 	var val string
 	if err := row.Scan(&val); err != nil {
 		t.Fatal(err)
 	}
-	if g, w := val, sql.LevelDefault.String(); g != w {
+	if g, w := val, sql.LevelSerializable.String(); g != w {
 		t.Fatalf("value mismatch\n Got: %v\nWant: %v", g, w)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		c := driverConn.(SpannerConn)
+		if g, w := c.IsolationLevel(), sql.LevelDefault; g != w {
+			return fmt.Errorf("isolation level mismatch\n Got: %v\nWant: %v", g, w)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	// We can set the isolation level using a SET statement.
@@ -2079,6 +2089,140 @@ func TestPostgreSQLCompatibilityGUCs(t *testing.T) {
 		verifySetFails(t, conn, "default_transaction_isolation", "'read committed'")
 		verifySetFails(t, conn, "server_version_num", "'150000'")
 	})
+}
+
+func TestDatabaseDefaultTransactionIsolation(t *testing.T) {
+	t.Parallel()
+
+	for _, dialect := range []databasepb.DatabaseDialect{
+		databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL,
+		databasepb.DatabaseDialect_POSTGRESQL,
+	} {
+		for _, dbOption := range []struct {
+			name        string
+			optionValue string
+			want        sql.IsolationLevel
+		}{
+			{name: "unset", optionValue: "", want: sql.LevelSerializable},
+			{name: "serializable", optionValue: "serializable", want: sql.LevelSerializable},
+			{name: "repeatable_read", optionValue: "repeatable read", want: sql.LevelRepeatableRead},
+		} {
+			t.Run(fmt.Sprintf("%s_%s", dialect.String(), dbOption.name), func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				server, _, serverTeardown := testutil.NewMockedSpannerInMemTestServer(t)
+				defer serverTeardown()
+				server.SetupSelectDialectAndIsolationResult(dialect, dbOption.optionValue)
+				db, err := sql.Open(
+					"spanner",
+					fmt.Sprintf("%s/projects/p/instances/i/databases/d?useplaintext=true", server.Address))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer silentClose(db)
+				conn, err := db.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer silentClose(conn)
+
+				// format returns the value that SHOW returns for the given isolation level in this dialect.
+				format := func(level sql.IsolationLevel) string {
+					if dialect != databasepb.DatabaseDialect_POSTGRESQL {
+						return level.String()
+					}
+					if level == sql.LevelRepeatableRead {
+						return "repeatable read"
+					}
+					return "serializable"
+				}
+				verifyShow := func(q interface {
+					QueryRowContext(context.Context, string, ...any) *sql.Row
+				}, statement, want string) {
+					t.Helper()
+					var val string
+					if err := q.QueryRowContext(ctx, statement).Scan(&val); err != nil {
+						t.Fatal(err)
+					}
+					if val != want {
+						t.Fatalf("%s mismatch\n Got: %v\nWant: %v", statement, val, want)
+					}
+				}
+				wantDefault := format(dbOption.want)
+
+				// The connection itself keeps LevelDefault, so transactions without an explicit
+				// isolation level send ISOLATION_LEVEL_UNSPECIFIED.
+				if err := conn.Raw(func(driverConn any) error {
+					if g, w := driverConn.(SpannerConn).IsolationLevel(), sql.LevelDefault; g != w {
+						return fmt.Errorf("IsolationLevel() mismatch\n Got: %v\nWant: %v", g, w)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				// SHOW returns the database default isolation level.
+				verifyShow(conn, "show transaction isolation level", wantDefault)
+				verifyShow(conn, getShowStatement(conn)+"isolation_level", wantDefault)
+				if dialect == databasepb.DatabaseDialect_POSTGRESQL {
+					verifyShow(conn, "show transaction_isolation", wantDefault)
+					verifyShow(conn, "show default_transaction_isolation", wantDefault)
+				}
+
+				// A read/write transaction without an isolation level sends ISOLATION_LEVEL_UNSPECIFIED.
+				tx, err := conn.BeginTx(ctx, &sql.TxOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				assertBeginIsolation(t, server, spannerpb.TransactionOptions_ISOLATION_LEVEL_UNSPECIFIED)
+
+				// SET TRANSACTION ISOLATION LEVEL changes the isolation level of the current transaction,
+				// but not the default isolation level.
+				tx, err = conn.BeginTx(ctx, &sql.TxOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(ctx, "set transaction isolation level repeatable read"); err != nil {
+					t.Fatal(err)
+				}
+				verifyShow(tx, "show transaction isolation level", format(sql.LevelRepeatableRead))
+				if dialect == databasepb.DatabaseDialect_POSTGRESQL {
+					verifyShow(tx, "show transaction_isolation", format(sql.LevelRepeatableRead))
+					verifyShow(tx, "show default_transaction_isolation", wantDefault)
+				}
+				if _, err := tx.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				assertBeginIsolation(t, server, spannerpb.TransactionOptions_REPEATABLE_READ)
+				verifyShow(conn, "show transaction isolation level", wantDefault)
+			})
+		}
+	}
+}
+
+// assertBeginIsolation verifies that the server received exactly one ExecuteSqlRequest since the
+// last time the requests were drained, and that this request started a transaction with the given
+// isolation level.
+func assertBeginIsolation(t *testing.T, server *testutil.MockedSpannerInMemTestServer, want spannerpb.TransactionOptions_IsolationLevel) {
+	t.Helper()
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	executeRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(executeRequests), 1; g != w {
+		t.Fatalf("execute requests count mismatch\n Got: %v\nWant: %v", g, w)
+	}
+	req := executeRequests[0].(*spannerpb.ExecuteSqlRequest)
+	if g := req.GetTransaction().GetBegin().GetIsolationLevel(); g != want {
+		t.Fatalf("begin isolation level mismatch\n Got: %v\nWant: %v", g, want)
+	}
 }
 
 func TestPostgreSQLCompatibilityGUCs_GoogleSQL(t *testing.T) {
