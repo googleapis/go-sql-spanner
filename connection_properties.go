@@ -761,7 +761,7 @@ var propertyDatabaseDialect = createReadOnlyConnectionProperty(
 	databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED,
 	false,
 	nil,
-	connectionstate.ContextUser,
+	connectionstate.ContextStartup,
 )
 var propertyLastDDLOperationID = createReadOnlyConnectionProperty(
 	"last_ddl_operation_id",
@@ -865,5 +865,8 @@ func createInitialConnectionStateWithDialect(dialect databasepb.DatabaseDialect,
 		}
 	}
 	state.SetInErrorTxBehavior(connectionstate.InErrorTxBehaviorAllowCommands)
+	if _, hasVal, _ := propertyDatabaseDialect.GetValue(state); !hasVal && dialect != databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
+		_ = propertyDatabaseDialect.SetValue(state, dialect, connectionstate.ContextStartup)
+	}
 	return state
 }
