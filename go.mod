@@ -14,7 +14,7 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	go.uber.org/goleak v1.3.0
 	google.golang.org/api v0.317.0
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261123191846-1e707ab9fbc2
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261130183617-828f6ef09496
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
