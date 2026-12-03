@@ -52,7 +52,7 @@ func listV(v ...*structpb.Value) *structpb.Value {
 	return structpb.NewListValue(&structpb.ListValue{Values: v})
 }
 
-func runChecksumRetry(t *testing.T, first, retry *sppb.ResultSet) (commitErr error, executions, commits int) {
+func runChecksumRetry(t *testing.T, first, retry *sppb.ResultSet) (executions, commits int, commitErr error) {
 	db, server, teardown := setupTestDBConnectionWithParams(t, "minSessions=1;maxSessions=1")
 	defer teardown()
 	db.SetMaxOpenConns(1)
@@ -93,7 +93,7 @@ func runChecksumRetry(t *testing.T, first, retry *sppb.ResultSet) (commitErr err
 		}
 	}
 	commits = len(testutil.RequestsOfType(reqs, reflect.TypeOf(&sppb.CommitRequest{})))
-	return commitErr, executions, commits
+	return executions, commits, commitErr
 }
 
 func TestRetryChecksumDetectsChangedReads(t *testing.T) {
@@ -116,7 +116,7 @@ func TestRetryChecksumDetectsChangedReads(t *testing.T) {
 		{"ARRAY<FLOAT64> [0.0] -> eight NULLs", checksumRetryResultSet([]*sppb.Type{arrFloatT}, []*structpb.Value{listV(numV(0))}), checksumRetryResultSet([]*sppb.Type{arrFloatT}, []*structpb.Value{listV(eight...)})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err, _, _ := runChecksumRetry(t, tc.first, tc.retry)
+			_, _, err := runChecksumRetry(t, tc.first, tc.retry)
 			if err != ErrAbortedDueToConcurrentModification {
 				t.Errorf("Commit after retry with changed rows: got %v, want ErrAbortedDueToConcurrentModification", err)
 			}
@@ -131,7 +131,7 @@ func TestRetryChecksumAcceptsUnchangedReads(t *testing.T) {
 			[]*structpb.Value{listV(nullV(), boolV(false)), nullV()},
 			[]*structpb.Value{listV(), listV(boolV(true))})
 	}
-	err, executions, commits := runChecksumRetry(t, rs(), rs())
+	executions, commits, err := runChecksumRetry(t, rs(), rs())
 	if err != nil {
 		t.Fatalf("Commit after retry with unchanged rows: got %v, want nil", err)
 	}
