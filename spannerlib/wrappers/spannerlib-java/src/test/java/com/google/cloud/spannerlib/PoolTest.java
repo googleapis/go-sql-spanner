@@ -54,14 +54,16 @@ public class PoolTest extends AbstractSpannerLibTest {
   }
 
   @Test
-  public void testCreatePoolIncludesNonAsciiDatabaseNameInError() {
-    String databaseName = "d-\u00fc\u65e5\u672c";
+  public void testCreatePoolPassesNonAsciiDatabaseRole() {
+    String databaseRole = "r\u00e9viseur";
     String dsn =
         String.format(
-            "localhost:%d/projects/p/instances/i/databases/%s?usePlainText=true",
-            getPort(), databaseName);
-    SpannerLibException exception =
-        assertThrows(SpannerLibException.class, () -> Pool.createPool(library, dsn));
-    assertTrue(exception.getMessage(), exception.getMessage().contains(databaseName));
+            "localhost:%d/projects/p/instances/i/databases/d?usePlainText=true;database_role=%s",
+            getPort(), databaseRole);
+    try (Pool pool = Pool.createPool(library, dsn)) {
+      CreateSessionRequest request =
+          mockSpanner.getRequestsOfType(CreateSessionRequest.class).get(0);
+      assertEquals(databaseRole, request.getSession().getCreatorRole());
+    }
   }
 }
