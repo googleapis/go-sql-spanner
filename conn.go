@@ -1111,7 +1111,7 @@ func (c *conn) PrepareContext(_ context.Context, query string) (driver.Stmt, err
 	if err != nil {
 		return nil, checkAndEnrichError(c.isPostgreSQL(), c.handleTxError(err))
 	}
-	return &stmt{conn: c, query: query, numArgs: len(args), execOptions: execOptions, statementInfo: info, parsedStatement: parsedStatement}, nil
+	return &stmt{conn: c, query: query, numArgs: numInput(c.parser.Dialect, args), execOptions: execOptions, statementInfo: info, parsedStatement: parsedStatement}, nil
 }
 
 // Adds any statement or transaction timeout to the given context. The deadline of the returned
