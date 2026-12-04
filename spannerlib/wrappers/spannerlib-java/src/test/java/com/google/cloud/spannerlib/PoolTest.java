@@ -52,4 +52,18 @@ public class PoolTest extends AbstractSpannerLibTest {
         assertThrows(SpannerLibException.class, () -> Pool.createPool(library, dsn));
     assertEquals(Code.PERMISSION_DENIED.getNumber(), exception.getStatus().getCode());
   }
+
+  @Test
+  public void testCreatePoolPassesNonAsciiDatabaseRole() {
+    String databaseRole = "r\u00e9viseur";
+    String dsn =
+        String.format(
+            "localhost:%d/projects/p/instances/i/databases/d?usePlainText=true;database_role=%s",
+            getPort(), databaseRole);
+    try (Pool pool = Pool.createPool(library, dsn)) {
+      CreateSessionRequest request =
+          mockSpanner.getRequestsOfType(CreateSessionRequest.class).get(0);
+      assertEquals(databaseRole, request.getSession().getCreatorRole());
+    }
+  }
 }
