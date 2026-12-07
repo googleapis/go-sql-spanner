@@ -1594,6 +1594,9 @@ func TestConn_CheckNamedValue(t *testing.T) {
 		{in: net.IPv6loopback, want: []byte(net.IPv6loopback)},
 		// Similarly, time.Duration is just an int64.
 		{in: time.Duration(1), want: int64(time.Duration(1))},
+		// ExecOptions and *ExecOptions are accepted statelessly and left in args for execution extraction.
+		{in: ExecOptions{DirectExecuteQuery: true}, want: ExecOptions{DirectExecuteQuery: true}},
+		{in: &ExecOptions{DirectExecuteQuery: true}, want: &ExecOptions{DirectExecuteQuery: true}},
 	}
 
 	for _, test := range tests {
@@ -2435,5 +2438,64 @@ func TestConnectorConfig_ConfiguredConnectionStateReadsFromInitialValues(t *test
 	}
 	if g, w := propertyDisableStatementCache.GetValueOrDefault(state), true; g != w {
 		t.Errorf("propertyDisableStatementCache mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestMergeQueryOptions_ClonesProtos(t *testing.T) {
+	t.Parallel()
+
+	srcOptions := &spannerpb.ExecuteSqlRequest_QueryOptions{
+		OptimizerVersion:           "4",
+		OptimizerStatisticsPackage: "pkg_src",
+	}
+	srcDirectedRead := &spannerpb.DirectedReadOptions{
+		Replicas: &spannerpb.DirectedReadOptions_IncludeReplicas_{
+			IncludeReplicas: &spannerpb.DirectedReadOptions_IncludeReplicas{
+				ReplicaSelections: []*spannerpb.DirectedReadOptions_ReplicaSelection{
+					{Location: "us-east1", Type: spannerpb.DirectedReadOptions_ReplicaSelection_READ_ONLY},
+				},
+			},
+		},
+	}
+	src := &spanner.QueryOptions{
+		Options:             srcOptions,
+		DirectedReadOptions: srcDirectedRead,
+	}
+
+	// Merging into empty dest must clone src protos so mutating dest does not mutate src.
+	dest := &spanner.QueryOptions{}
+	mergeQueryOptions(dest, src)
+	if dest.Options == nil || dest.DirectedReadOptions == nil {
+		t.Fatalf("expected merged Options and DirectedReadOptions to be non-nil")
+	}
+	dest.Options.OptimizerVersion = "mutated"
+	dest.DirectedReadOptions.GetIncludeReplicas().ReplicaSelections = nil
+	if g, w := srcOptions.OptimizerVersion, "4"; g != w {
+		t.Errorf("src Options.OptimizerVersion mutated\nGot:  %q\nWant: %q", g, w)
+	}
+	if g, w := len(srcDirectedRead.GetIncludeReplicas().GetReplicaSelections()), 1; g != w {
+		t.Errorf("src DirectedReadOptions replica count mutated\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// Merging into non-empty dest preserves dest fields not set in src and does not mutate src.
+	destExisting := &spanner.QueryOptions{
+		Options: &spannerpb.ExecuteSqlRequest_QueryOptions{
+			OptimizerVersion: "1",
+		},
+	}
+	srcPartial := &spanner.QueryOptions{
+		Options: &spannerpb.ExecuteSqlRequest_QueryOptions{
+			OptimizerStatisticsPackage: "pkg_overlay",
+		},
+	}
+	mergeQueryOptions(destExisting, srcPartial)
+	if g, w := destExisting.Options.OptimizerVersion, "1"; g != w {
+		t.Errorf("destExisting OptimizerVersion mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if g, w := destExisting.Options.OptimizerStatisticsPackage, "pkg_overlay"; g != w {
+		t.Errorf("destExisting OptimizerStatisticsPackage mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if g, w := srcPartial.Options.OptimizerVersion, ""; g != w {
+		t.Errorf("srcPartial OptimizerVersion mutated\nGot:  %q\nWant: %q", g, w)
 	}
 }

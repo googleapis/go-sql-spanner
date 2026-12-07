@@ -315,11 +315,17 @@ func (s *executableRunPartitionedQueryStatement) execContext(ctx context.Context
 }
 
 func (s *executableRunPartitionedQueryStatement) queryContext(ctx context.Context, c *conn, opts *ExecOptions, args []driver.NamedValue) (driver.Rows, error) {
-	if c.tempExecOptions == nil {
-		c.tempExecOptions = &ExecOptions{}
+	restore := c.state.PushStatementScopedValues(true)
+	defer restore()
+	if err := propertyAutoPartitionMode.SetStatementScopedValue(c.state, true); err != nil {
+		return nil, err
 	}
-	c.tempExecOptions.PartitionedQueryOptions.AutoPartitionQuery = true
-	return c.QueryContext(ctx, s.stmt.Statement, args)
+	if opts != nil && opts.DirectExecuteQuery {
+		if err := propertyDirectExecuteQuery.SetStatementScopedValue(c.state, true); err != nil {
+			return nil, err
+		}
+	}
+	return c.querySingle(ctx, s.stmt.Statement /* isPartOfMultiStatementString = */, false, args)
 }
 
 type executableBeginStatement struct {

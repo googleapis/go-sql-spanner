@@ -2499,3 +2499,332 @@ func TestConnectionState_NilReceiver_AccessorsAndMutators(t *testing.T) {
 		t.Errorf("Snapshot mismatch\nGot:  %v\nWant: %v", g, w)
 	}
 }
+
+func TestConnectionState_PushStatementScopedValues(t *testing.T) {
+	t.Parallel()
+
+	var nilState *ConnectionState
+	nilRestore := nilState.PushStatementScopedValues(false)
+	nilRestore()
+	nilRestoreInherit := nilState.PushStatementScopedValues(true)
+	nilRestoreInherit()
+	if g, w := nilState.HasStatementScopedValue(nil), false; g != w {
+		t.Errorf("nilState.HasStatementScopedValue mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	prop := mustCreateInternalConnectionProperty(t, "scoped_prop", "default")
+	otherProp := mustCreateInternalConnectionProperty(t, "other_scoped_prop", "other_default")
+	state, err := NewConnectionState(TypeNonTransactional, nil, nil)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+	if g, w := state.HasStatementScopedValue(prop), false; g != w {
+		t.Errorf("HasStatementScopedValue before set mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	if err := prop.SetStatementScopedValue(state, "outer"); err != nil {
+		t.Fatalf("SetStatementScopedValue(outer) failed: %v", err)
+	}
+	if g, w := state.HasStatementScopedValue(prop), true; g != w {
+		t.Errorf("HasStatementScopedValue after set mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// Non-inheriting push clears inner scope and restores outer scope.
+	restore := state.PushStatementScopedValues(false)
+	if g, w := prop.GetValueOrDefault(state), "default"; g != w {
+		t.Errorf("pushed value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if err := prop.SetStatementScopedValue(state, "inner"); err != nil {
+		t.Fatalf("SetStatementScopedValue(inner) failed: %v", err)
+	}
+	if g, w := prop.GetValueOrDefault(state), "inner"; g != w {
+		t.Errorf("inner value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	restore()
+	if g, w := prop.GetValueOrDefault(state), "outer"; g != w {
+		t.Errorf("restored value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// Inheriting push preserves outer values, isolates inner mutations, and drops inner additions on restore.
+	restoreInherit := state.PushStatementScopedValues(true)
+	if g, w := prop.GetValueOrDefault(state), "outer"; g != w {
+		t.Errorf("inherited outer value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if err := prop.SetStatementScopedValue(state, "overridden"); err != nil {
+		t.Fatalf("SetStatementScopedValue(overridden) failed: %v", err)
+	}
+	if err := otherProp.SetStatementScopedValue(state, "inner_only"); err != nil {
+		t.Fatalf("SetStatementScopedValue(inner_only) failed: %v", err)
+	}
+	restoreInherit()
+	if g, w := prop.GetValueOrDefault(state), "outer"; g != w {
+		t.Errorf("value after inheriting restore mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := state.HasStatementScopedValue(otherProp), false; g != w {
+		t.Errorf("otherProp leaked after inheriting restore\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// Calling restore a second time after clearing must be a no-op (idempotent).
+	state.ClearStatementScopedValues()
+	restore()
+	restoreInherit()
+	if g, w := prop.GetValueOrDefault(state), "default"; g != w {
+		t.Errorf("second restore resurrected cleared statement-scoped value\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConnectionState_CommitAndRollback_PreserveStatementScopedValues(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		stateType Type
+		commit    bool
+	}{
+		{name: "Transactional_Commit", stateType: TypeTransactional, commit: true},
+		{name: "Transactional_Rollback", stateType: TypeTransactional, commit: false},
+		{name: "NonTransactional_Commit", stateType: TypeNonTransactional, commit: true},
+		{name: "NonTransactional_Rollback", stateType: TypeNonTransactional, commit: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			prop := mustCreateInternalConnectionProperty(t, "scoped_prop", "default")
+			state, err := NewConnectionState(tc.stateType, nil, nil)
+			if err != nil {
+				t.Fatalf("NewConnectionState failed: %v", err)
+			}
+			if err := state.Begin(); err != nil {
+				t.Fatalf("Begin failed: %v", err)
+			}
+			if err := prop.SetStatementScopedValue(state, "active"); err != nil {
+				t.Fatalf("SetStatementScopedValue failed: %v", err)
+			}
+
+			if tc.commit {
+				if err := state.Commit(); err != nil {
+					t.Fatalf("Commit failed: %v", err)
+				}
+			} else {
+				if err := state.Rollback(); err != nil {
+					t.Fatalf("Rollback failed: %v", err)
+				}
+			}
+
+			if g, w := prop.GetValueOrDefault(state), "active"; g != w {
+				t.Errorf("statement-scoped value after tx end mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+
+			state.ClearStatementScopedValues()
+			if g, w := prop.GetValueOrDefault(state), "default"; g != w {
+				t.Errorf("statement-scoped value after ClearStatementScopedValues mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestConnectionState_StatementScopePolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		policy             StatementScopePolicy
+		inTransaction      bool
+		setLocal           bool
+		wantValue          string
+		wantHasScopedValue bool
+	}{
+		{
+			name:               "allowed applies in autocommit mode",
+			policy:             StatementScopeAllowed,
+			inTransaction:      false,
+			wantValue:          "statement",
+			wantHasScopedValue: true,
+		},
+		{
+			name:               "allowed overrides local inside transaction",
+			policy:             StatementScopeAllowed,
+			inTransaction:      true,
+			setLocal:           true,
+			wantValue:          "statement",
+			wantHasScopedValue: true,
+		},
+		{
+			name:               "autocommit-only applies outside transaction",
+			policy:             StatementScopeAutocommitOnly,
+			inTransaction:      false,
+			wantValue:          "statement",
+			wantHasScopedValue: true,
+		},
+		{
+			name:               "autocommit-only falls back to transaction value inside transaction",
+			policy:             StatementScopeAutocommitOnly,
+			inTransaction:      true,
+			wantValue:          "transaction",
+			wantHasScopedValue: false,
+		},
+		{
+			name:               "autocommit-only falls back to local value inside transaction",
+			policy:             StatementScopeAutocommitOnly,
+			inTransaction:      true,
+			setLocal:           true,
+			wantValue:          "local",
+			wantHasScopedValue: false,
+		},
+		{
+			name:               "ignored falls back to session value in autocommit mode",
+			policy:             StatementScopeIgnored,
+			inTransaction:      false,
+			wantValue:          "session",
+			wantHasScopedValue: false,
+		},
+		{
+			name:               "ignored falls back to transaction value inside transaction",
+			policy:             StatementScopeIgnored,
+			inTransaction:      true,
+			wantValue:          "transaction",
+			wantHasScopedValue: false,
+		},
+		{
+			name:               "ignored falls back to local value inside transaction",
+			policy:             StatementScopeIgnored,
+			inTransaction:      true,
+			setLocal:           true,
+			wantValue:          "local",
+			wantHasScopedValue: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			property := CreateConnectionPropertyWithStatementScopePolicy("sample_prop", "sample", "default", true, nil, ContextUser, tc.policy, ConvertString)
+			state, err := NewConnectionState(TypeTransactional, map[string]ConnectionProperty{property.Key(): property}, nil)
+			if err != nil {
+				t.Fatalf("NewConnectionState failed: %v", err)
+			}
+			if err := property.SetValue(state, "session", ContextUser); err != nil {
+				t.Fatalf("SetValue(session) failed: %v", err)
+			}
+			if tc.inTransaction {
+				if err := state.Begin(); err != nil {
+					t.Fatalf("Begin failed: %v", err)
+				}
+				if err := property.SetValue(state, "transaction", ContextUser); err != nil {
+					t.Fatalf("SetValue(transaction) failed: %v", err)
+				}
+				if tc.setLocal {
+					if err := property.SetLocalValue(state, "local"); err != nil {
+						t.Fatalf("SetLocalValue failed: %v", err)
+					}
+				}
+			}
+			if err := property.SetStatementScopedValue(state, "statement"); err != nil {
+				t.Fatalf("SetStatementScopedValue failed: %v", err)
+			}
+
+			snapshot := state.Snapshot()
+			for _, candidate := range []*ConnectionState{state, snapshot} {
+				if g, w := property.GetValueOrDefault(candidate), tc.wantValue; g != w {
+					t.Errorf("GetValueOrDefault mismatch\nGot:  %q\nWant: %q", g, w)
+				}
+				gotErrVal, _, err := property.GetValueOrError(candidate)
+				if err != nil {
+					t.Fatalf("GetValueOrError failed: %v", err)
+				}
+				if g, w := gotErrVal, tc.wantValue; g != w {
+					t.Errorf("GetValueOrError mismatch\nGot:  %q\nWant: %q", g, w)
+				}
+				propVal := property.GetConnectionPropertyValue(candidate)
+				if propVal == nil {
+					t.Fatalf("expected non-nil ConnectionPropertyValue")
+				}
+				rawVal, _ := propVal.GetValue()
+				if g, w := rawVal, tc.wantValue; g != w {
+					t.Errorf("GetConnectionPropertyValue mismatch\nGot:  %q\nWant: %q", g, w)
+				}
+				if g, w := candidate.HasStatementScopedValue(property), tc.wantHasScopedValue; g != w {
+					t.Errorf("HasStatementScopedValue mismatch\nGot:  %v\nWant: %v", g, w)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectionState_StatementScopeAutocommitOnly_TracksTransactionTransitions(t *testing.T) {
+	t.Parallel()
+
+	property := CreateConnectionPropertyWithStatementScopePolicy("sample_prop", "sample", "default", true, nil, ContextUser, StatementScopeAutocommitOnly, ConvertString)
+	state, err := NewConnectionState(TypeTransactional, map[string]ConnectionProperty{property.Key(): property}, nil)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+	if err := property.SetValue(state, "session", ContextUser); err != nil {
+		t.Fatalf("SetValue failed: %v", err)
+	}
+	if err := property.SetStatementScopedValue(state, "statement"); err != nil {
+		t.Fatalf("SetStatementScopedValue failed: %v", err)
+	}
+	if g, w := property.GetValueOrDefault(state), "statement"; g != w {
+		t.Fatalf("before Begin mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if err := state.Begin(); err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+	if g, w := property.GetValueOrDefault(state), "session"; g != w {
+		t.Errorf("inside transaction mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if err := state.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+	if g, w := property.GetValueOrDefault(state), "statement"; g != w {
+		t.Errorf("after Commit mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+}
+
+func TestTypedConnectionProperty_NilReceiverSafety(t *testing.T) {
+	t.Parallel()
+
+	var nilProperty *TypedConnectionProperty[string]
+	state, err := NewConnectionState(TypeNonTransactional, nil, nil)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+	if g, w := nilProperty.GetValueOrDefault(state), ""; g != w {
+		t.Errorf("GetValueOrDefault on nil property mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if g, w := nilProperty.StatementScopePolicy(), StatementScopeAllowed; g != w {
+		t.Errorf("StatementScopePolicy on nil property mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g := nilProperty.GetConnectionPropertyValue(state); g != nil {
+		t.Errorf("GetConnectionPropertyValue on nil property mismatch\nGot:  %v\nWant: <nil>", g)
+	}
+	if _, _, err := nilProperty.GetValueOrError(state); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("GetValueOrError on nil property code mismatch\nGot:  %v\nWant: %v", status.Code(err), codes.InvalidArgument)
+	}
+	if g, w := nilProperty.Key(), ""; g != w {
+		t.Errorf("Key on nil property mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if g, w := state.HasStatementScopedValue(nilProperty), false; g != w {
+		t.Errorf("HasStatementScopedValue on typed-nil property mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(nilProperty.SetStatementScopedValue(state, "value")), codes.InvalidArgument; g != w {
+		t.Errorf("SetStatementScopedValue on nil property code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(nilProperty.SetStatementScopedUntypedValue(state, "value")), codes.InvalidArgument; g != w {
+		t.Errorf("SetStatementScopedUntypedValue on nil property code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(nilProperty.SetStatementScopedDefaultValue(state)), codes.InvalidArgument; g != w {
+		t.Errorf("SetStatementScopedDefaultValue on nil property code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(nilProperty.ResetStatementScopedValue(state)), codes.InvalidArgument; g != w {
+		t.Errorf("ResetStatementScopedValue on nil property code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	property := CreateConnectionProperty("sample_prop", "sample", "default", true, nil, ContextUser, ConvertString)
+	if g, w := property.GetValueOrDefault(nil), "default"; g != w {
+		t.Errorf("GetValueOrDefault on nil state mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+}
