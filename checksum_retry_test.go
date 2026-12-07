@@ -53,6 +53,8 @@ func listV(v ...*structpb.Value) *structpb.Value {
 }
 
 func runChecksumRetry(t *testing.T, first, retry *sppb.ResultSet) (executions, commits int, commitErr error) {
+	t.Helper()
+
 	db, server, teardown := setupTestDBConnectionWithParams(t, "minSessions=1;maxSessions=1")
 	defer teardown()
 	db.SetMaxOpenConns(1)
@@ -97,6 +99,8 @@ func runChecksumRetry(t *testing.T, first, retry *sppb.ResultSet) (executions, c
 }
 
 func TestRetryChecksumDetectsChangedReads(t *testing.T) {
+	t.Parallel()
+
 	boolT := &sppb.Type{Code: sppb.TypeCode_BOOL}
 	int64T := &sppb.Type{Code: sppb.TypeCode_INT64}
 	arrInt64T := &sppb.Type{Code: sppb.TypeCode_ARRAY, ArrayElementType: int64T}
@@ -117,14 +121,16 @@ func TestRetryChecksumDetectsChangedReads(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := runChecksumRetry(t, tc.first, tc.retry)
-			if err != ErrAbortedDueToConcurrentModification {
-				t.Errorf("Commit after retry with changed rows: got %v, want ErrAbortedDueToConcurrentModification", err)
+			if g, w := err, ErrAbortedDueToConcurrentModification; g != w {
+				t.Errorf("commit error mismatch\nGot:  %v\nWant: %v", g, w)
 			}
 		})
 	}
 }
 
 func TestRetryChecksumAcceptsUnchangedReads(t *testing.T) {
+	t.Parallel()
+
 	arrBoolT := &sppb.Type{Code: sppb.TypeCode_ARRAY, ArrayElementType: &sppb.Type{Code: sppb.TypeCode_BOOL}}
 	rs := func() *sppb.ResultSet {
 		return checksumRetryResultSet([]*sppb.Type{arrBoolT, arrBoolT},
@@ -133,17 +139,21 @@ func TestRetryChecksumAcceptsUnchangedReads(t *testing.T) {
 	}
 	executions, commits, err := runChecksumRetry(t, rs(), rs())
 	if err != nil {
-		t.Fatalf("Commit after retry with unchanged rows: got %v, want nil", err)
+		t.Fatalf("failed to commit after retry with unchanged rows: %v", err)
 	}
-	if executions != 2 {
-		t.Fatalf("query executions = %d, want 2 (original and replay)", executions)
+	// The query runs once in the original attempt and once in the replay.
+	if g, w := executions, 2; g != w {
+		t.Fatalf("query execution count mismatch\nGot:  %v\nWant: %v", g, w)
 	}
-	if commits != 2 {
-		t.Fatalf("commit attempts = %d, want 2 (aborted and retried)", commits)
+	// The first commit is aborted and the second commit succeeds.
+	if g, w := commits, 2; g != w {
+		t.Fatalf("commit count mismatch\nGot:  %v\nWant: %v", g, w)
 	}
 }
 
 func TestHashValueDistinguishesKinds(t *testing.T) {
+	t.Parallel()
+
 	sum := func(vals ...*structpb.Value) string {
 		it := &checksumRowIterator{}
 		h := sha256.New()
@@ -164,10 +174,19 @@ func TestHashValueDistinguishesKinds(t *testing.T) {
 			[]*structpb.Value{structV(map[string]*structpb.Value{"a": structV(map[string]*structpb.Value{"b": boolV(false)}), "c": boolV(true)})},
 			[]*structpb.Value{structV(map[string]*structpb.Value{"a": structV(map[string]*structpb.Value{"b": boolV(false), "c": boolV(true)})})}},
 		{"empty list and NULL", []*structpb.Value{listV()}, []*structpb.Value{nullV()}},
+		{"empty struct and empty list", []*structpb.Value{structV(nil)}, []*structpb.Value{listV()}},
+		{"empty struct and NULL", []*structpb.Value{structV(nil)}, []*structpb.Value{nullV()}},
+		{"empty string and empty list", []*structpb.Value{strV("")}, []*structpb.Value{listV()}},
+		{"empty string and NULL", []*structpb.Value{strV("")}, []*structpb.Value{nullV()}},
+		{"string 0 and number 0", []*structpb.Value{strV("0")}, []*structpb.Value{numV(0)}},
+		{"struct key-value boundary",
+			[]*structpb.Value{structV(map[string]*structpb.Value{"ab": strV("c")})},
+			[]*structpb.Value{structV(map[string]*structpb.Value{"a": strV("bc")})}},
+		{"nil value and nothing", []*structpb.Value{nil}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if sum(tc.a...) == sum(tc.b...) {
-				t.Errorf("%s hash to the same checksum", tc.name)
+				t.Errorf("values hash to the same checksum")
 			}
 		})
 	}
@@ -178,6 +197,8 @@ func structV(fields map[string]*structpb.Value) *structpb.Value {
 }
 
 func TestMetadataChecksumFormat(t *testing.T) {
+	t.Parallel()
+
 	md := &sppb.ResultSetMetadata{RowType: &sppb.StructType{Fields: []*sppb.StructType_Field{
 		{Name: "a", Type: &sppb.Type{Code: sppb.TypeCode_INT64}},
 		{Name: "bc", Type: &sppb.Type{Code: sppb.TypeCode_STRING}},
@@ -191,7 +212,7 @@ func TestMetadataChecksumFormat(t *testing.T) {
 		0, 0, 0, 1, 'a', 0, 0, 0, 2, // INT64 is type code 2
 		0, 0, 0, 2, 'b', 'c', 0, 0, 0, 6, // STRING is type code 6
 	})
-	if !bytes.Equal(got.Sum(nil), want[:]) {
-		t.Fatalf("metadata checksum = %x, want %x", got.Sum(nil), want)
+	if g, w := got.Sum(nil), want[:]; !bytes.Equal(g, w) {
+		t.Fatalf("metadata checksum mismatch\nGot:  %x\nWant: %x", g, w)
 	}
 }
