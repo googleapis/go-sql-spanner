@@ -33,6 +33,9 @@ public class GoString extends Structure implements Structure.ByValue {
   public long n;
 
   public GoString(String p) {
+    // Force JNA to marshal `p` as UTF-8 instead of `jna.encoding` / the JVM default charset,
+    // so the native byte buffer matches the UTF-8 byte length we store in `n` below.
+    setStringEncoding(StandardCharsets.UTF_8.name());
     this.p = Preconditions.checkNotNull(p);
     this.n = p.getBytes(StandardCharsets.UTF_8).length;
   }
