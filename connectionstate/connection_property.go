@@ -69,6 +69,9 @@ type ConnectionProperty interface {
 	// Internal indicates whether this property is internal to the driver and not exposed
 	// to SQL statements or DSN extraction.
 	Internal() bool
+	// ReadOnly indicates whether this property is read-only and cannot be modified
+	// by user SQL statements (SET/RESET) or DSN parameter extraction.
+	ReadOnly() bool
 	// CreateDefaultValue creates an initial value of the property with the default value of the property as the current
 	// and reset value.
 	CreateDefaultValue() ConnectionPropertyValue
@@ -124,6 +127,22 @@ func CreateConnectionProperty[T comparable](name, description string, defaultVal
 func CreateConnectionPropertyWithStatementScopePolicy[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context Context, policy StatementScopePolicy, converter func(value string) (T, error)) *TypedConnectionProperty[T] {
 	prop := CreateConnectionPropertyWithExtension("", name, description, defaultValue, hasDefaultValue, validValues, context, converter)
 	prop.statementScopePolicy = policy
+	return prop
+}
+
+// CreateReadOnlyConnectionProperty creates a new read-only ConnectionProperty with a specific type.
+// Read-only properties cannot be modified via user SQL statements (SET/RESET) or DSN parameters.
+//
+// Properties created with ContextUser can still be updated internally by the driver via
+// TypedConnectionProperty.SetValue(..., ContextUser) and are reset to their initial value by
+// ConnectionState.Reset(ContextUser) (e.g. on conn.ResetSession).
+//
+// Properties created with ContextStartup cannot be modified at runtime via
+// TypedConnectionProperty setters and are not reset by ConnectionState.Reset(ContextUser);
+// their value is fixed at startup (via initial values or ContextStartup).
+func CreateReadOnlyConnectionProperty[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context Context) *TypedConnectionProperty[T] {
+	prop := CreateConnectionProperty(name, description, defaultValue, hasDefaultValue, validValues, context, nil)
+	prop.readOnly = true
 	return prop
 }
 
@@ -216,6 +235,7 @@ type TypedConnectionProperty[T comparable] struct {
 	sensitive            bool
 	converter            func(string) (T, error)
 	internal             bool
+	readOnly             bool
 }
 
 func (p *TypedConnectionProperty[T]) StatementScopePolicy() StatementScopePolicy {
@@ -227,6 +247,10 @@ func (p *TypedConnectionProperty[T]) StatementScopePolicy() StatementScopePolicy
 
 func (p *TypedConnectionProperty[T]) Internal() bool {
 	return p.internal
+}
+
+func (p *TypedConnectionProperty[T]) ReadOnly() bool {
+	return p.readOnly
 }
 
 func (p *TypedConnectionProperty[T]) IsSensitive() bool {
@@ -282,6 +306,9 @@ func (p *TypedConnectionProperty[T]) CreateTypedInitialValue(value T) Connection
 }
 
 func (p *TypedConnectionProperty[T]) Convert(value string) (any, error) {
+	if p.readOnly {
+		return nil, readOnlyPropertyErr(p.Key())
+	}
 	if p.converter == nil {
 		return nil, status.Errorf(codes.InvalidArgument, "property %q does not support string conversion", p.Key())
 	}
@@ -652,6 +679,10 @@ func (p *TypedConnectionProperty[T]) checkValidValue(value T) error {
 
 func unknownPropertyErr(key string) error {
 	return status.Errorf(codes.InvalidArgument, "unrecognized configuration property %q", key)
+}
+
+func readOnlyPropertyErr(key string) error {
+	return status.Errorf(codes.FailedPrecondition, "property %s is read-only", key)
 }
 
 // ConnectionPropertyValue is the public interface for connection state property values.

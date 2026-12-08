@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="spannerlib-dotnet-grpc-impl" />
     <InternalsVisibleTo Include="spannerlib-dotnet-grpc-tests" />
   </ItemGroup>
 

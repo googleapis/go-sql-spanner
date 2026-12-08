@@ -30,7 +30,6 @@ import com.google.spanner.v1.StructType.Field;
 import com.google.spanner.v1.Type;
 import com.google.spanner.v1.TypeCode;
 import io.grpc.Channel;
-import io.grpc.ManagedChannelBuilder;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -122,7 +121,7 @@ public abstract class AbstractSpannerLibTest extends AbstractMockServerTest {
       int numChannels = 20;
       List<Channel> channels = new ArrayList<>(numChannels);
       for (int i = 0; i < numChannels; i++) {
-        channels.add(ManagedChannelBuilder.forTarget(grpcServerAddress).usePlaintext().build());
+        channels.add(grpcServer.createChannelBuilder(grpcServerAddress).build());
       }
       return new GrpcSpannerLibraryImpl(channels);
 

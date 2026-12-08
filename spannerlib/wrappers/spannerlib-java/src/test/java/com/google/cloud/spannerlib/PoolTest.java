@@ -24,6 +24,7 @@ import com.google.cloud.spanner.MockSpannerServiceImpl.SimulatedExecutionTime;
 import com.google.rpc.Code;
 import com.google.spanner.v1.CreateSessionRequest;
 import io.grpc.Status;
+import java.nio.charset.StandardCharsets;
 import org.junit.Test;
 
 public class PoolTest extends AbstractSpannerLibTest {
@@ -51,5 +52,28 @@ public class PoolTest extends AbstractSpannerLibTest {
     SpannerLibException exception =
         assertThrows(SpannerLibException.class, () -> Pool.createPool(library, dsn));
     assertEquals(Code.PERMISSION_DENIED.getNumber(), exception.getStatus().getCode());
+  }
+
+  @Test
+  public void testCreatePoolPassesNonAsciiDatabaseRole() {
+    String databaseRole = "r\u00e9viseur";
+    String dsn =
+        String.format(
+            "localhost:%d/projects/p/instances/i/databases/d?usePlainText=true;database_role=%s",
+            getPort(), databaseRole);
+    // Use a non-UTF-8 jna.encoding to verify native string marshaling does not depend on it.
+    String previousEncoding = System.getProperty("jna.encoding");
+    System.setProperty("jna.encoding", StandardCharsets.US_ASCII.name());
+    try (Pool pool = Pool.createPool(library, dsn)) {
+      CreateSessionRequest request =
+          mockSpanner.getRequestsOfType(CreateSessionRequest.class).get(0);
+      assertEquals(databaseRole, request.getSession().getCreatorRole());
+    } finally {
+      if (previousEncoding == null) {
+        System.clearProperty("jna.encoding");
+      } else {
+        System.setProperty("jna.encoding", previousEncoding);
+      }
+    }
   }
 }

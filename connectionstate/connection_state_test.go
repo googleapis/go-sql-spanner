@@ -2500,6 +2500,676 @@ func TestConnectionState_NilReceiver_AccessorsAndMutators(t *testing.T) {
 	}
 }
 
+func TestCreateReadOnlyConnectionProperty_UserMutationsRejected(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateReadOnlyConnectionProperty("read_only_prop", "Read-only test property", "default_val", true, nil, ContextUser)
+	properties := map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}
+
+	tests := []struct {
+		name      string
+		stateType Type
+		inTx      bool
+		exec      func(state *ConnectionState) error
+	}{
+		{
+			name:      "SetValue_Literal_NonTx",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", prop.Key(), "other", ContextUser) },
+		},
+		{
+			name:      "SetValue_Null_NonTx",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", prop.Key(), "null", ContextUser) },
+		},
+		{
+			name:      "SetValue_NULL_Uppercase_Tx",
+			stateType: TypeTransactional,
+			inTx:      true,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", prop.Key(), " NULL ", ContextUser) },
+		},
+		{
+			name:      "SetValue_Default_NonTx",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", prop.Key(), "default", ContextUser) },
+		},
+		{
+			name:      "SetValue_DEFAULT_Uppercase_Tx",
+			stateType: TypeTransactional,
+			inTx:      true,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", prop.Key(), " DEFAULT ", ContextUser) },
+		},
+		{
+			name:      "SetValue_CaseInsensitiveName",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", "READ_ONLY_PROP", "null", ContextUser) },
+		},
+		{
+			name:      "SetLocalValue_Null_OutsideTx",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "null", false) },
+		},
+		{
+			name:      "SetLocalValue_Default_OutsideTx",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "default", false) },
+		},
+		{
+			name:      "SetLocalValue_Null_InTx",
+			stateType: TypeTransactional,
+			inTx:      true,
+			exec:      func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "null", false) },
+		},
+		{
+			name:      "SetLocalValue_Default_InTx",
+			stateType: TypeTransactional,
+			inTx:      true,
+			exec:      func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "default", true) },
+		},
+		{
+			name:      "SetValue_ContextStartup",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetValue("", prop.Key(), "other", ContextStartup) },
+		},
+		{
+			name:      "SetLocalValue_Literal_InTx",
+			stateType: TypeTransactional,
+			inTx:      true,
+			exec:      func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "other", false) },
+		},
+		{
+			name:      "SetLocalValue_Empty_OutsideTx",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "", false) },
+		},
+		{
+			name:      "SetStatementScopedValue_Literal",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetStatementScopedValue("", prop.Key(), "other") },
+		},
+		{
+			name:      "SetStatementScopedValue_Null",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetStatementScopedValue("", prop.Key(), "null") },
+		},
+		{
+			name:      "SetStatementScopedValue_Default",
+			stateType: TypeNonTransactional,
+			exec:      func(state *ConnectionState) error { return state.SetStatementScopedValue("", prop.Key(), "default") },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			initialValues := map[string]ConnectionPropertyValue{
+				prop.Key(): prop.CreateTypedInitialValue("initial_val"),
+			}
+			state, err := NewConnectionState(tc.stateType, properties, initialValues)
+			if err != nil {
+				t.Fatalf("NewConnectionState failed: %v", err)
+			}
+			if err := prop.SetValue(state, "runtime_val", ContextUser); err != nil {
+				t.Fatalf("internal SetValue failed: %v", err)
+			}
+			if tc.inTx {
+				if err := state.Begin(); err != nil {
+					t.Fatalf("Begin failed: %v", err)
+				}
+			}
+
+			err = tc.exec(state)
+			if err == nil {
+				t.Fatalf("expected error for read-only property mutation, got nil")
+			}
+			if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+				t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := err.Error(), "rpc error: code = FailedPrecondition desc = property read_only_prop is read-only"; g != w {
+				t.Errorf("error message mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := prop.GetValueOrDefault(state), "runtime_val"; g != w {
+				t.Errorf("property value modified despite error\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_ExtractValuesAndConvert(t *testing.T) {
+	t.Parallel()
+
+	roProp := CreateReadOnlyConnectionProperty("read_only_prop", "Read-only test property", "default_val", true, nil, ContextUser)
+	rwProp := CreateConnectionProperty("writable_prop", "Writable test property", "default_rw", true, nil, ContextUser, ConvertString)
+	properties := map[string]ConnectionProperty{
+		roProp.Key(): roProp,
+		rwProp.Key(): rwProp,
+	}
+
+	// Absent read-only key must succeed and still extract sibling writable properties.
+	extracted, err := ExtractValues(properties, map[string]string{"writable_prop": "custom_rw"})
+	if err != nil {
+		t.Fatalf("ExtractValues failed when read-only key absent: %v", err)
+	}
+	if g, w := len(extracted), 1; g != w {
+		t.Errorf("extracted count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if _, exists := extracted[roProp.Key()]; exists {
+		t.Errorf("unexpected read-only property in extracted values")
+	}
+	if propVal, ok := extracted[rwProp.Key()]; !ok {
+		t.Errorf("expected writable_prop to be extracted")
+	} else if val, err := propVal.GetValue(); err != nil {
+		t.Fatalf("GetValue failed: %v", err)
+	} else if g, w := val, "custom_rw"; g != w {
+		t.Errorf("writable_prop value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	wantErr := "rpc error: code = FailedPrecondition desc = property read_only_prop is read-only"
+	for _, value := range []string{"anything", "null", "default", ""} {
+		_, err := roProp.Convert(value)
+		if err == nil {
+			t.Errorf("Convert(%q): expected error, got nil", value)
+			continue
+		}
+		if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+			t.Errorf("Convert(%q) error code mismatch\nGot:  %v\nWant: %v", value, g, w)
+		}
+		if g, w := err.Error(), wantErr; g != w {
+			t.Errorf("Convert(%q) error message mismatch\nGot:  %v\nWant: %v", value, g, w)
+		}
+	}
+
+	for _, key := range []string{"read_only_prop", "readonlyprop"} {
+		for _, value := range []string{"null", "default", "anything", ""} {
+			_, err := ExtractValues(properties, map[string]string{key: value})
+			if err == nil {
+				t.Errorf("ExtractValues(%q=%q): expected error, got nil", key, value)
+				continue
+			}
+			if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+				t.Errorf("ExtractValues(%q=%q) error code mismatch\nGot:  %v\nWant: %v", key, value, g, w)
+			}
+			if g, w := err.Error(), wantErr; g != w {
+				t.Errorf("ExtractValues(%q=%q) error message mismatch\nGot:  %v\nWant: %v", key, value, g, w)
+			}
+		}
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_InternalSetAndResetAllowed(t *testing.T) {
+	t.Parallel()
+
+	userRO := CreateReadOnlyConnectionProperty("user_ro", "User-context read-only", "", false, nil, ContextUser)
+	startupRO := CreateReadOnlyConnectionProperty("startup_ro", "Startup-context read-only", "unset", false, nil, ContextStartup)
+	properties := map[string]ConnectionProperty{
+		userRO.Key():    userRO,
+		startupRO.Key(): startupRO,
+	}
+	initialValues := map[string]ConnectionPropertyValue{
+		startupRO.Key(): startupRO.CreateTypedInitialValue("POSTGRESQL"),
+	}
+
+	state, err := NewConnectionState(TypeTransactional, properties, initialValues)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+	if err := userRO.SetValue(state, "runtime_val", ContextUser); err != nil {
+		t.Fatalf("internal SetValue failed: %v", err)
+	}
+	if g, w := userRO.GetValueOrDefault(state), "runtime_val"; g != w {
+		t.Errorf("user_ro mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if err := state.Reset(ContextUser); err != nil {
+		t.Fatalf("Reset(ContextUser) failed: %v", err)
+	}
+	if val, hasVal, err := userRO.GetValueOrError(state); err != nil {
+		t.Fatalf("GetValueOrError failed: %v", err)
+	} else {
+		if g, w := val, ""; g != w {
+			t.Errorf("user_ro after Reset(ContextUser) mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+		if g, w := hasVal, false; g != w {
+			t.Errorf("user_ro HasValue after Reset(ContextUser) mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+	}
+	if g, w := startupRO.GetValueOrDefault(state), "POSTGRESQL"; g != w {
+		t.Errorf("startup_ro after Reset(ContextUser) mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// ContextStartup update is allowed via ContextStartup and restored to initial value by Reset(ContextStartup).
+	if err := startupRO.SetValue(state, "GOOGLE_STANDARD_SQL", ContextStartup); err != nil {
+		t.Fatalf("startupRO.SetValue(ContextStartup) failed: %v", err)
+	}
+	if g, w := startupRO.GetValueOrDefault(state), "GOOGLE_STANDARD_SQL"; g != w {
+		t.Errorf("startup_ro after SetValue(ContextStartup) mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if err := state.Reset(ContextStartup); err != nil {
+		t.Fatalf("Reset(ContextStartup) failed: %v", err)
+	}
+	if g, w := startupRO.GetValueOrDefault(state), "POSTGRESQL"; g != w {
+		t.Errorf("startup_ro after Reset(ContextStartup) mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConnectionState_StartupProperty_NullAndDefaultRejected(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateConnectionProperty("startup_prop", "Startup property", "initial", false, nil, ContextStartup, noop)
+	properties := map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}
+
+	tests := []struct {
+		name string
+		inTx bool
+		exec func(state *ConnectionState) error
+	}{
+		{
+			name: "SetValue_Null",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetValue("", prop.Key(), "null", ContextUser) },
+		},
+		{
+			name: "SetValue_Default",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetValue("", prop.Key(), "default", ContextUser) },
+		},
+		{
+			name: "SetLocalValue_Null_InTx",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "null", false) },
+		},
+		{
+			name: "SetLocalValue_Default_InTx",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "default", false) },
+		},
+		{
+			name: "SetLocalValue_Null_OutsideTx",
+			inTx: false,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "null", false) },
+		},
+		{
+			name: "SetLocalValue_Default_OutsideTx",
+			inTx: false,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", prop.Key(), "default", false) },
+		},
+		{
+			name: "SetStatementScopedValue_Null",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetStatementScopedValue("", prop.Key(), "null") },
+		},
+		{
+			name: "SetStatementScopedValue_Default",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetStatementScopedValue("", prop.Key(), "default") },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			state, err := NewConnectionState(TypeTransactional, properties, map[string]ConnectionPropertyValue{
+				prop.Key(): prop.CreateTypedInitialValue("configured"),
+			})
+			if err != nil {
+				t.Fatalf("NewConnectionState failed: %v", err)
+			}
+			if tc.inTx {
+				if err := state.Begin(); err != nil {
+					t.Fatalf("Begin failed: %v", err)
+				}
+			}
+			err = tc.exec(state)
+			if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+				t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := prop.GetValueOrDefault(state), "configured"; g != w {
+				t.Errorf("startup_prop value modified despite error\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestConnectionState_ReadOnlyAlias_NullAndDefaultRejected(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateConnectionProperty("target_prop", "Target property", "default_val", true, nil, ContextUser, ConvertString)
+	properties := map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}
+
+	tests := []struct {
+		name string
+		inTx bool
+		exec func(state *ConnectionState) error
+	}{
+		{
+			name: "SetValue_Null",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetValue("", "alias_ro", "null", ContextUser) },
+		},
+		{
+			name: "SetValue_Default",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetValue("", "alias_ro", "default", ContextUser) },
+		},
+		{
+			name: "SetValue_MixedCaseAlias",
+			inTx: false,
+			exec: func(state *ConnectionState) error { return state.SetValue("", "ALIAS_RO", "null", ContextUser) },
+		},
+		{
+			name: "SetLocalValue_Null_InTx",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", "alias_ro", "null", false) },
+		},
+		{
+			name: "SetLocalValue_Default_InTx",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", "alias_ro", "default", true) },
+		},
+		{
+			name: "SetLocalValue_Null_OutsideTx",
+			inTx: false,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", "alias_ro", "null", false) },
+		},
+		{
+			name: "SetLocalValue_Default_OutsideTx",
+			inTx: false,
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", "alias_ro", "default", false) },
+		},
+		{
+			name: "SetStatementScopedValue_Null",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetStatementScopedValue("", "alias_ro", "null") },
+		},
+		{
+			name: "SetStatementScopedValue_Default",
+			inTx: true,
+			exec: func(state *ConnectionState) error { return state.SetStatementScopedValue("", "alias_ro", "default") },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			state, err := NewConnectionState(TypeTransactional, properties, nil)
+			if err != nil {
+				t.Fatalf("NewConnectionState failed: %v", err)
+			}
+			state.AddAlias("alias_ro", prop.Key(), true)
+			if err := state.SetValue("", prop.Key(), "custom_val", ContextUser); err != nil {
+				t.Fatalf("SetValue on target failed: %v", err)
+			}
+			if tc.inTx {
+				if err := state.Begin(); err != nil {
+					t.Fatalf("Begin failed: %v", err)
+				}
+			}
+			err = tc.exec(state)
+			if g, w := status.Code(err), codes.InvalidArgument; g != w {
+				t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := prop.GetValueOrDefault(state), "custom_val"; g != w {
+				t.Errorf("target_prop value modified despite error\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestConnectionProperty_ReadOnlyFlagAndConverter(t *testing.T) {
+	t.Parallel()
+
+	roProp := CreateReadOnlyConnectionProperty("ro_prop", "Read-only", "", false, nil, ContextUser)
+	rwProp := CreateConnectionProperty("rw_prop", "Read-write", "", false, nil, ContextUser, ConvertString)
+	internalProp := mustCreateInternalConnectionProperty(t, "internal_prop", "")
+
+	if g, w := roProp.ReadOnly(), true; g != w {
+		t.Errorf("roProp.ReadOnly() mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := rwProp.ReadOnly(), false; g != w {
+		t.Errorf("rwProp.ReadOnly() mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := internalProp.ReadOnly(), false; g != w {
+		t.Errorf("internalProp.ReadOnly() mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	converter := CreateReadOnlyConverter[string]("legacy_ro")
+	_, err := converter("anything")
+	if err == nil {
+		t.Fatalf("CreateReadOnlyConverter: expected error, got nil")
+	}
+	if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+		t.Errorf("CreateReadOnlyConverter error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := err.Error(), "rpc error: code = FailedPrecondition desc = property legacy_ro is read-only"; g != w {
+		t.Errorf("CreateReadOnlyConverter error message mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_StartupContextBlocksRuntimeSetValue(t *testing.T) {
+	t.Parallel()
+
+	startupRO := CreateReadOnlyConnectionProperty("startup_ro", "Startup read-only", "default", false, nil, ContextStartup)
+	state, err := NewConnectionState(TypeTransactional, map[string]ConnectionProperty{
+		startupRO.Key(): startupRO,
+	}, map[string]ConnectionPropertyValue{
+		startupRO.Key(): startupRO.CreateTypedInitialValue("POSTGRESQL"),
+	})
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+
+	// String-based ConnectionState setters must report the read-only error (not the Startup context error).
+	wantROErr := "rpc error: code = FailedPrecondition desc = property startup_ro is read-only"
+	for _, err := range []error{
+		state.SetValue("", startupRO.Key(), "GOOGLE_STANDARD_SQL", ContextUser),
+		state.SetValue("", startupRO.Key(), "null", ContextUser),
+		state.SetValue("", startupRO.Key(), "default", ContextStartup),
+		state.SetLocalValue("", startupRO.Key(), "null", false),
+		state.SetStatementScopedValue("", startupRO.Key(), "default"),
+	} {
+		if err == nil {
+			t.Errorf("string setter: expected error, got nil")
+			continue
+		}
+		if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+			t.Errorf("string setter error code mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+		if g, w := err.Error(), wantROErr; g != w {
+			t.Errorf("string setter error message mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+	}
+
+	if g, w := status.Code(startupRO.SetValue(state, "GOOGLE_STANDARD_SQL", ContextUser)), codes.FailedPrecondition; g != w {
+		t.Errorf("SetValue(ContextUser) error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(startupRO.SetDefaultValue(state, ContextUser)), codes.FailedPrecondition; g != w {
+		t.Errorf("SetDefaultValue(ContextUser) error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(startupRO.ResetValue(state, ContextUser)), codes.FailedPrecondition; g != w {
+		t.Errorf("ResetValue(ContextUser) error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(startupRO.SetLocalValue(state, "GOOGLE_STANDARD_SQL")), codes.FailedPrecondition; g != w {
+		t.Errorf("SetLocalValue error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(startupRO.SetStatementScopedValue(state, "GOOGLE_STANDARD_SQL")), codes.FailedPrecondition; g != w {
+		t.Errorf("SetStatementScopedValue error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := startupRO.GetValueOrDefault(state), "POSTGRESQL"; g != w {
+		t.Errorf("startup_ro value modified\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_ValidValuesAndTransactionalCommitRollback(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateReadOnlyConnectionProperty("ro_enum", "Read-only enum", "A", true, []string{"A", "B"}, ContextUser)
+	state, err := NewConnectionState(TypeTransactional, map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+
+	if g, w := status.Code(prop.SetValue(state, "INVALID", ContextUser)), codes.InvalidArgument; g != w {
+		t.Errorf("invalid value error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	if err := state.Begin(); err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+	if err := prop.SetValue(state, "B", ContextUser); err != nil {
+		t.Fatalf("SetValue('B') in tx failed: %v", err)
+	}
+	if g, w := prop.GetValueOrDefault(state), "B"; g != w {
+		t.Errorf("in-tx value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if err := state.Rollback(); err != nil {
+		t.Fatalf("Rollback failed: %v", err)
+	}
+	if g, w := prop.GetValueOrDefault(state), "A"; g != w {
+		t.Errorf("after rollback value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	if err := state.Begin(); err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+	if err := prop.SetValue(state, "B", ContextUser); err != nil {
+		t.Fatalf("SetValue('B') in tx failed: %v", err)
+	}
+	if err := state.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+	if g, w := prop.GetValueOrDefault(state), "B"; g != w {
+		t.Errorf("after commit value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_NonReadOnlyAliasRejected(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateReadOnlyConnectionProperty("ro_target", "Read-only target", "initial", true, nil, ContextUser)
+	properties := map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}
+
+	tests := []struct {
+		name string
+		exec func(state *ConnectionState) error
+	}{
+		{
+			name: "SetLiteral",
+			exec: func(state *ConnectionState) error { return state.SetValue("", "alias_rw", "other", ContextUser) },
+		},
+		{
+			name: "SetNull",
+			exec: func(state *ConnectionState) error { return state.SetValue("", "alias_rw", "null", ContextUser) },
+		},
+		{
+			name: "SetDefault",
+			exec: func(state *ConnectionState) error { return state.SetValue("", "alias_rw", "default", ContextUser) },
+		},
+		{
+			name: "SetLocalNull",
+			exec: func(state *ConnectionState) error { return state.SetLocalValue("", "alias_rw", "null", false) },
+		},
+		{
+			name: "SetStatementScopedDefault",
+			exec: func(state *ConnectionState) error { return state.SetStatementScopedValue("", "alias_rw", "default") },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			state, err := NewConnectionState(TypeTransactional, properties, nil)
+			if err != nil {
+				t.Fatalf("NewConnectionState failed: %v", err)
+			}
+			state.AddAlias("alias_rw", prop.Key(), false)
+			if err := prop.SetValue(state, "runtime_val", ContextUser); err != nil {
+				t.Fatalf("SetValue failed: %v", err)
+			}
+
+			err = tc.exec(state)
+			if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+				t.Errorf("alias mutation error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := prop.GetValueOrDefault(state), "runtime_val"; g != w {
+				t.Errorf("target property modified despite error\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_SnapshotEnforcesReadOnly(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateReadOnlyConnectionProperty("ro_target", "Read-only target", "initial", true, nil, ContextUser)
+	state, err := NewConnectionState(TypeTransactional, map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+	if err := prop.SetValue(state, "runtime_val", ContextUser); err != nil {
+		t.Fatalf("SetValue failed: %v", err)
+	}
+
+	snap := state.Snapshot()
+	for _, err := range []error{
+		snap.SetValue("", prop.Key(), "other", ContextUser),
+		snap.SetValue("", prop.Key(), "null", ContextUser),
+		snap.SetValue("", prop.Key(), "default", ContextUser),
+		snap.SetLocalValue("", prop.Key(), "null", false),
+		snap.SetStatementScopedValue("", prop.Key(), "default"),
+	} {
+		if g, w := status.Code(err), codes.FailedPrecondition; g != w {
+			t.Errorf("snapshot mutation error code mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+	}
+	if g, w := prop.GetValueOrDefault(snap), "runtime_val"; g != w {
+		t.Errorf("snapshot value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestCreateReadOnlyConnectionProperty_ExtensionWithSameNameIsolated(t *testing.T) {
+	t.Parallel()
+
+	prop := CreateReadOnlyConnectionProperty("ro_target", "Read-only target", "initial", true, nil, ContextUser)
+	state, err := NewConnectionState(TypeTransactional, map[string]ConnectionProperty{
+		prop.Key(): prop,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewConnectionState failed: %v", err)
+	}
+	if err := prop.SetValue(state, "runtime_val", ContextUser); err != nil {
+		t.Fatalf("SetValue failed: %v", err)
+	}
+
+	if err := state.SetValue("custom", prop.Key(), "ext_val", ContextUser); err != nil {
+		t.Fatalf("extension SetValue failed: %v", err)
+	}
+	extVal, ok, err := state.GetValue("custom", prop.Key())
+	if err != nil || !ok {
+		t.Fatalf("extension GetValue failed: ok=%v, err=%v", ok, err)
+	}
+	if g, w := extVal, "ext_val"; g != w {
+		t.Errorf("extension value mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := prop.GetValueOrDefault(state), "runtime_val"; g != w {
+		t.Errorf("target property corrupted by extension set\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
 func TestConnectionState_PushStatementScopedValues(t *testing.T) {
 	t.Parallel()
 

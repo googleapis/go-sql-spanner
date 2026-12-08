@@ -28,10 +28,13 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
+// Deprecated: Use CreateReadOnlyConnectionProperty instead. A property created with
+// CreateConnectionProperty and CreateReadOnlyConverter does not mark the property as read-only
+// and will still allow RESET, SET ... = DEFAULT, and SET ... = NULL.
 func CreateReadOnlyConverter[T any](property string) func(value string) (T, error) {
 	return func(value string) (T, error) {
 		var t T
-		return t, status.Errorf(codes.FailedPrecondition, "property %s is read-only", property)
+		return t, readOnlyPropertyErr(property)
 	}
 }
 
