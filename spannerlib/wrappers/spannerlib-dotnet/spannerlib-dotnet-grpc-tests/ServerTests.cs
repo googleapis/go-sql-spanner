@@ -12,9 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using System.Diagnostics;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using Google.Cloud.Spanner.V1;
 using Google.Cloud.SpannerLib.V1;
+using GrpcMetadata = global::Grpc.Core.Metadata;
+using GrpcChannel = global::Grpc.Net.Client.GrpcChannel;
+using GrpcChannelOptions = global::Grpc.Net.Client.GrpcChannelOptions;
+using GrpcStatusCode = global::Grpc.Core.StatusCode;
+using RpcException = global::Grpc.Core.RpcException;
 
 namespace Google.Cloud.SpannerLib.Grpc;
 
@@ -37,19 +46,381 @@ public class Tests
     }
 
     [Test]
-    public void TestStartStop()
+    public async Task TestStartStop()
     {
         Assert.That(_server.IsRunning, Is.False);
         var file = _server.Start();
         Assert.That(_server.IsRunning, Is.True);
-        
-        using var channel = GrpcLibSpanner.ForUnixSocket(file);
-        var client = new V1.SpannerLib.SpannerLibClient(channel);
-        var info = client.Info(new InfoRequest());
-        Assert.That(info, Is.Not.Null);
+        AssertValidAuthToken(_server.AuthToken);
+        if (!OperatingSystem.IsWindows())
+        {
+            var directory = Path.GetDirectoryName(file)!;
+            var directoryMode = File.GetUnixFileMode(directory);
+            Assert.That(directoryMode, Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute));
+            var socketMode = File.GetUnixFileMode(file);
+            Assert.That(socketMode, Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite));
+        }
 
-        StopServerAndWait();
+        await AssertTransportAuthChecksAsync(token => GrpcLibSpanner.ForUnixSocket(file, token), _server.AuthToken!);
+
+        _server.Stop();
         Assert.That(_server.IsRunning, Is.False);
+        Assert.That(_server.AuthToken, Is.Null);
+        Assert.That(File.Exists(file), Is.False);
+        Assert.That(Directory.Exists(Path.GetDirectoryName(file)!), Is.False);
+    }
+
+    [Test]
+    [NonParallelizable]
+    public void TestStartStop_UnixSocketWithNonAsciiTempDirectory()
+    {
+        var previousTmp = Environment.GetEnvironmentVariable("TMP");
+        var previousTemp = Environment.GetEnvironmentVariable("TEMP");
+        var previousTmpDir = Environment.GetEnvironmentVariable("TMPDIR");
+        // Keep the directory name short so the full Unix socket path stays below OS sun_path limits (104/108 bytes).
+        var nonAsciiDirectoryName = $"sl-ø-{Guid.NewGuid().ToString("N").Substring(0, 6)}";
+        var nonAsciiTempDirectory = Path.Combine(Path.GetTempPath(), nonAsciiDirectoryName);
+        Directory.CreateDirectory(nonAsciiTempDirectory);
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Environment.SetEnvironmentVariable("TMP", nonAsciiTempDirectory);
+                Environment.SetEnvironmentVariable("TEMP", nonAsciiTempDirectory);
+            }
+            else
+            {
+                Environment.SetEnvironmentVariable("TMPDIR", nonAsciiTempDirectory);
+            }
+
+            var (socketPath, authToken) = _server.StartWithAuth(Server.AddressType.UnixDomainSocket);
+            Assert.That(socketPath, Does.Contain(nonAsciiDirectoryName));
+            Assert.That(IsPathWithinDirectory(socketPath, nonAsciiTempDirectory), Is.True, $"Unexpected socket path: {socketPath}");
+            Assert.That(File.Exists(socketPath), Is.True, $"Decoded socket path does not exist: {socketPath}");
+
+            using (var channel = GrpcLibSpanner.ForUnixSocket(socketPath, authToken))
+            {
+                var client = new V1.SpannerLib.SpannerLibClient(channel);
+                Assert.That(client.Info(new InfoRequest()), Is.Not.Null);
+            }
+
+            _server.Stop();
+            Assert.That(_server.IsRunning, Is.False);
+            Assert.That(File.Exists(socketPath), Is.False);
+            Assert.That(Directory.Exists(Path.GetDirectoryName(socketPath)!), Is.False);
+        }
+        finally
+        {
+            _server.Stop();
+            Environment.SetEnvironmentVariable("TMP", previousTmp);
+            Environment.SetEnvironmentVariable("TEMP", previousTemp);
+            Environment.SetEnvironmentVariable("TMPDIR", previousTmpDir);
+            DeleteDirectoryIfExists(nonAsciiTempDirectory);
+        }
+    }
+
+    [Test]
+    public async Task TestStartStop_TcpRequiresAuthentication()
+    {
+        var address = _server.Start(Server.AddressType.Tcp);
+        Assert.That(_server.IsRunning, Is.True);
+        AssertValidAuthToken(_server.AuthToken);
+
+        var colonIndex = address.LastIndexOf(':');
+        Assert.That(colonIndex, Is.GreaterThan(0));
+        var host = address.Substring(0, colonIndex).Trim('[', ']');
+        Assert.That(IPAddress.IsLoopback(IPAddress.Parse(host)), Is.True, $"Expected loopback address, got: {address}");
+
+        await AssertTransportAuthChecksAsync(token => GrpcLibSpanner.ForTcpSocket(address, token), _server.AuthToken!);
+        using (var oneArgTcpChannel = GrpcLibSpanner.ForTcpSocket(address))
+        {
+            await AssertUnauthenticatedClientAsync(oneArgTcpChannel);
+        }
+
+        var firstToken = _server.AuthToken!;
+        _server.Stop();
+        Assert.That(_server.IsRunning, Is.False);
+        Assert.That(_server.AuthToken, Is.Null);
+
+        var secondAddress = _server.Start(Server.AddressType.Tcp);
+        AssertValidAuthToken(_server.AuthToken);
+        Assert.That(_server.AuthToken, Is.Not.EqualTo(firstToken));
+
+        using var staleTokenChannel = GrpcLibSpanner.ForTcpSocket(secondAddress, firstToken);
+        await AssertUnauthenticatedClientAsync(staleTokenChannel);
+    }
+
+    [Test]
+    [NonParallelizable]
+    public void TestStartStop_BypassesHttpProxy()
+    {
+        var previousProxy = HttpClient.DefaultProxy;
+        try
+        {
+            HttpClient.DefaultProxy = new WebProxy("http://127.0.0.1:1");
+
+            var tcpAddress = _server.Start(Server.AddressType.Tcp);
+            using (var proxiedChannel = GrpcChannel.ForAddress($"http://{tcpAddress}", new GrpcChannelOptions
+            {
+                HttpHandler = new SocketsHttpHandler { UseProxy = true },
+                DisposeHttpClient = true,
+            }))
+            {
+                var proxiedClient = new V1.SpannerLib.SpannerLibClient(proxiedChannel);
+                var proxyException = Assert.Throws<RpcException>(() => proxiedClient.Info(new InfoRequest()))!;
+                Assert.That(proxyException.StatusCode, Is.AnyOf(GrpcStatusCode.Unavailable, GrpcStatusCode.Internal));
+            }
+            using (var tcpChannel = GrpcLibSpanner.ForTcpSocket(tcpAddress, _server.AuthToken))
+            {
+                var tcpClient = new V1.SpannerLib.SpannerLibClient(tcpChannel);
+                Assert.That(tcpClient.Info(new InfoRequest()), Is.Not.Null);
+            }
+            _server.Stop();
+
+            var socketPath = _server.Start(Server.AddressType.UnixDomainSocket);
+            using (var unixChannel = GrpcLibSpanner.ForUnixSocket(socketPath, _server.AuthToken))
+            {
+                var unixClient = new V1.SpannerLib.SpannerLibClient(unixChannel);
+                Assert.That(unixClient.Info(new InfoRequest()), Is.Not.Null);
+            }
+        }
+        finally
+        {
+            HttpClient.DefaultProxy = previousProxy;
+        }
+    }
+
+    [Test]
+    public void TestStart_InvalidAddressTypeThrowsArgumentOutOfRangeException()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => _server.Start((Server.AddressType)99));
+        Assert.That(_server.IsRunning, Is.False);
+        Assert.That(_server.AuthToken, Is.Null);
+    }
+
+    [Test]
+    public void TestStartWithAuth_ReturnsAtomicAddressAndToken()
+    {
+        var (address, authToken) = _server.StartWithAuth(Server.AddressType.Tcp);
+        Assert.That(address, Is.Not.Null.And.Not.Empty);
+        AssertValidAuthToken(authToken);
+        Assert.That(_server.AuthToken, Is.EqualTo(authToken));
+        using var channel = GrpcLibSpanner.ForTcpSocket(address, authToken);
+        var client = new V1.SpannerLib.SpannerLibClient(channel);
+        Assert.That(client.Info(new InfoRequest()), Is.Not.Null);
+    }
+
+    [Test]
+    [TestCase("192.0.2.1:50051")]
+    [TestCase("127.0.0.1@192.0.2.1:50051")]
+    [TestCase("example.com:50051")]
+    [TestCase("[[::1]]:50051")]
+    public void TestForTcpSocket_WithAuthToken_RejectsNonLoopbackAndMalformedTargets(string address)
+    {
+        Assert.Throws<InvalidOperationException>(() => GrpcLibSpanner.ForTcpSocket(address, "0123456789abcdef0123456789abcdef"));
+    }
+
+    [Test]
+    public void TestForTcpSocket_WithoutAuthToken_AllowsExternalHostChannel()
+    {
+        using var channel = GrpcLibSpanner.ForTcpSocket("192.0.2.1:50051");
+        Assert.That(channel.Target, Is.EqualTo("192.0.2.1:50051"));
+    }
+
+    [Test]
+    [TestCase("127.0.0.1:50051")]
+    [TestCase("127.0.1.2:65535")]
+    [TestCase("127.255.255.254:1")]
+    [TestCase("[::1]:50051")]
+    [TestCase("[0:0:0:0:0:0:0:1]:8080")]
+    [TestCase("[::ffff:127.0.0.1]:50051")]
+    public void TestValidateLoopbackAddress_AllowsValidLiteralLoopback(string address)
+    {
+        Assert.DoesNotThrow(() => Server.ValidateLoopbackAddress(address));
+    }
+
+    [Test]
+    [TestCase(null)]
+    [TestCase("")]
+    [TestCase("127.0.0.1")]
+    [TestCase("127.0.0.1:")]
+    [TestCase(":50051")]
+    [TestCase("127.0.0.1:0")]
+    [TestCase("127.0.0.1:00")]
+    [TestCase("127.0.0.1:080")]
+    [TestCase("127.0.0.1:65536")]
+    [TestCase("127.0.0.1:+80")]
+    [TestCase("127.0.0.1:-1")]
+    [TestCase("127.0.0.1:abc")]
+    [TestCase("localhost:50051")]
+    [TestCase("127.1:50051")]
+    [TestCase("0177.0.0.1:50051")]
+    [TestCase("2130706433:50051")]
+    [TestCase("127.00.0.1:50051")]
+    [TestCase("127.0.0.256:50051")]
+    [TestCase("0.0.0.0:50051")]
+    [TestCase("192.0.2.1:50051")]
+    [TestCase("::1:50051")]
+    [TestCase("[::1:50051")]
+    [TestCase("::1]:50051")]
+    [TestCase("[[::1]]:50051")]
+    [TestCase("[::1]]:50051")]
+    [TestCase("[]:50051")]
+    [TestCase("[127.0.0.1]:50051")]
+    [TestCase("[::1%lo0]:50051")]
+    [TestCase("[2001:db8::1]:50051")]
+    [TestCase("[::]:50051")]
+    [TestCase("[::127.0.0.1]:50051")]
+    [TestCase("[::ffff:192.0.2.1]:50051")]
+    [TestCase("[::ffff:0127.0.0.1]:50051")]
+    [TestCase("[::ffff:0177.0.0.1]:50051")]
+    [TestCase("[::ffff:127.00.0.1]:50051")]
+    [TestCase("127.0.0.1@192.0.2.1:50051")]
+    [TestCase("127.0.0.1/path:50051")]
+    [TestCase("127.0.0.1?x=1:50051")]
+    [TestCase("127.0.0.1#frag:50051")]
+    [TestCase(" 127.0.0.1:50051")]
+    [TestCase("127.0.0.1:50051\n")]
+    public void TestValidateLoopbackAddress_RejectsInvalidOrNonLoopback(string? address)
+    {
+        Assert.Throws<InvalidOperationException>(() => Server.ValidateLoopbackAddress(address));
+    }
+
+    [Test]
+    public async Task TestServerLifecycleErrorsAndRestart()
+    {
+        var firstSocket = _server.Start();
+        var firstToken = _server.AuthToken;
+        AssertValidAuthToken(firstToken);
+        using (var oneArgUnixChannel = GrpcLibSpanner.ForUnixSocket(firstSocket))
+        {
+            await AssertUnauthenticatedClientAsync(oneArgUnixChannel);
+        }
+        Assert.Throws<InvalidOperationException>(() => _server.Start());
+        _server.Stop();
+        _server.Stop();
+        Assert.That(_server.IsRunning, Is.False);
+        Assert.That(_server.AuthToken, Is.Null);
+
+        var secondSocket = _server.Start();
+        Assert.That(secondSocket, Is.Not.EqualTo(firstSocket));
+        AssertValidAuthToken(_server.AuthToken);
+        Assert.That(_server.AuthToken, Is.Not.EqualTo(firstToken));
+
+        using var oldTokenChannel = GrpcLibSpanner.ForUnixSocket(secondSocket, firstToken);
+        await AssertUnauthenticatedClientAsync(oldTokenChannel);
+
+        using var channel = GrpcLibSpanner.ForUnixSocket(secondSocket, _server.AuthToken);
+        var client = new V1.SpannerLib.SpannerLibClient(channel);
+        Assert.That(client.Info(new InfoRequest()), Is.Not.Null);
+
+        _server.Dispose();
+        Assert.That(_server.IsRunning, Is.False);
+        Assert.That(_server.AuthToken, Is.Null);
+        Assert.That(File.Exists(secondSocket), Is.False);
+        Assert.That(Directory.Exists(Path.GetDirectoryName(secondSocket)!), Is.False);
+        Assert.DoesNotThrow(() => _server.Stop());
+        Assert.Throws<ObjectDisposedException>(() => _server.Start());
+    }
+
+    private static void AssertValidAuthToken(string? authToken)
+    {
+        Assert.That(authToken, Is.Not.Null);
+        Assert.That(Regex.IsMatch(authToken!, @"\A[A-Za-z0-9_-]{43}\z"), Is.True, $"Unexpected token format: {authToken}");
+    }
+
+    private static async Task AssertTransportAuthChecksAsync(Func<string?, GrpcChannel> createChannel, string validToken)
+    {
+        using (var authenticatedChannel = createChannel(validToken))
+        {
+            var client = new V1.SpannerLib.SpannerLibClient(authenticatedChannel);
+            Assert.That(client.Info(new InfoRequest()), Is.Not.Null);
+        }
+
+        Assert.Throws<FormatException>(() => createChannel("bad\r\ntoken"));
+
+        var firstCharMutated = (validToken[0] == 'a' ? 'b' : 'a') + validToken.Substring(1);
+        var lastCharMutated = validToken.Substring(0, validToken.Length - 1) + (validToken[^1] == 'a' ? 'b' : 'a');
+        var rejectedTokens = new[]
+        {
+            null,
+            string.Empty,
+            "   ",
+            "wrong-token-value-123456",
+            firstCharMutated,
+            lastCharMutated,
+            validToken.Substring(0, validToken.Length - 1),
+            validToken + "x",
+        };
+        foreach (var token in rejectedTokens)
+        {
+            using var channel = createChannel(token);
+            await AssertUnauthenticatedClientAsync(channel);
+        }
+
+        // Verify wrong/lowercase scheme headers and malformed/duplicate headers are rejected even with the real token.
+        // Use a fresh channel per case because repeated InTapHandle early aborts on one connection do not reset
+        // grpc-go's keepalive ping-strike counter against SocketsHttpHandler's automatic HTTP/2 RTT pings.
+        var rejectedMetadataCases = new[]
+        {
+            new GrpcMetadata { { "authorization", string.Empty } },
+            new GrpcMetadata { { "authorization", "Bearer " } },
+            new GrpcMetadata { { "authorization", $" Bearer {validToken}" } },
+            new GrpcMetadata { { "authorization", $"Bearer  {validToken}" } },
+            new GrpcMetadata { { "authorization", $"Bearer {validToken} " } },
+            new GrpcMetadata { { "authorization", $"Basic {validToken}" } },
+            new GrpcMetadata { { "authorization", $"bearer {validToken}" } },
+            new GrpcMetadata { { "authorization", validToken } },
+            new GrpcMetadata
+            {
+                { "authorization", $"Bearer {validToken}" },
+                { "authorization", $"Bearer {validToken}" },
+            },
+            new GrpcMetadata
+            {
+                { "authorization", $"Bearer {validToken}" },
+                { "authorization", "Bearer wrong-token" },
+            },
+        };
+        foreach (var headers in rejectedMetadataCases)
+        {
+            using var bareChannel = createChannel(null);
+            var bareClient = new V1.SpannerLib.SpannerLibClient(bareChannel);
+            var exception = Assert.Throws<RpcException>(() => bareClient.Info(new InfoRequest(), headers))!;
+            Assert.That(exception.StatusCode, Is.EqualTo(GrpcStatusCode.Unauthenticated));
+        }
+    }
+
+    private static async Task AssertUnauthenticatedClientAsync(GrpcChannel channel)
+    {
+        var client = new V1.SpannerLib.SpannerLibClient(channel);
+        var infoException = Assert.Throws<RpcException>(() => client.Info(new InfoRequest()))!;
+        Assert.That(infoException.StatusCode, Is.EqualTo(GrpcStatusCode.Unauthenticated));
+
+        var createPoolException = Assert.Throws<RpcException>(() =>
+            client.CreatePool(new CreatePoolRequest { ConnectionString = "projects/p/instances/i/databases/d" }))!;
+        Assert.That(createPoolException.StatusCode, Is.EqualTo(GrpcStatusCode.Unauthenticated));
+
+        using var serverStream = client.ExecuteStreaming(new ExecuteRequest
+        {
+            ExecuteSqlRequest = new ExecuteSqlRequest { Sql = "SELECT 1" }
+        });
+        var streamException = await Assert.ThrowsAsync<RpcException>(async () => await serverStream.ResponseStream.MoveNext(CancellationToken.None));
+        Assert.That(streamException!.StatusCode, Is.EqualTo(GrpcStatusCode.Unauthenticated));
+
+        using var bidiStream = client.ConnectionStream();
+        try
+        {
+            await bidiStream.RequestStream.WriteAsync(new ConnectionStreamRequest());
+        }
+        catch (RpcException exception) when (exception.StatusCode is GrpcStatusCode.Cancelled or GrpcStatusCode.Unauthenticated)
+        {
+            // When the server rejects the stream immediately in InTapHandle before reading requests,
+            // WriteAsync may fail with Cancelled if the server's stream termination arrives first.
+        }
+        var bidiException = (await Assert.ThrowsAsync<RpcException>(async () =>
+            await bidiStream.ResponseStream.MoveNext(CancellationToken.None)))!;
+        Assert.That(bidiException.StatusCode, Is.EqualTo(GrpcStatusCode.Unauthenticated));
     }
 
     [Test]
@@ -81,31 +452,20 @@ public class Tests
                     Assert.That(_server.IsRunning, Is.True);
                     Assert.That(File.Exists(markerFilePath), Is.False);
 
-                    using var channel = GrpcLibSpanner.ForUnixSocket(socketAddress);
+                    using var channel = GrpcLibSpanner.ForUnixSocket(socketAddress, _server.AuthToken);
                     var client = new V1.SpannerLib.SpannerLibClient(channel);
                     var info = client.Info(new InfoRequest());
                     Assert.That(info, Is.Not.Null);
                 }
                 finally
                 {
-                    StopServerAndWait();
+                    _server.Stop();
                 }
             });
         }
         finally
         {
             DeleteDirectoryIfExists(markerDirectory);
-        }
-    }
-
-    private void StopServerAndWait()
-    {
-        _server.Stop();
-        var watch = Stopwatch.StartNew();
-        // Wait for the child process to fully exit and release handles (e.g. CWD lock on Windows).
-        while (_server.IsRunning && watch.ElapsedMilliseconds < 5000)
-        {
-            Thread.Sleep(10);
         }
     }
 
@@ -480,5 +840,21 @@ public class Tests
         return exceptionMessage
             .Substring(prefixIndex + prefix.Length)
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    [Test]
+    public void TestTryReadLastDiagnosticLine()
+    {
+        using var multiLineStream = new MemoryStream(Encoding.UTF8.GetBytes("first error line\nactual cause\n   \n"));
+        using var multiLineReader = new StreamReader(multiLineStream, Encoding.UTF8);
+        Assert.That(
+            Server.TryReadLastDiagnosticLine(multiLineReader, TimeSpan.FromSeconds(1)),
+            Is.EqualTo("actual cause"));
+
+        using var emptyStream = new MemoryStream(Encoding.UTF8.GetBytes("\n  \n"));
+        using var emptyReader = new StreamReader(emptyStream, Encoding.UTF8);
+        Assert.That(
+            Server.TryReadLastDiagnosticLine(emptyReader, TimeSpan.FromSeconds(1)),
+            Is.Null);
     }
 }
