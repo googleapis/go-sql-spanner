@@ -145,6 +145,9 @@ func extractValue(prop ConnectionProperty, values map[string]string) (Connection
 			return nil, nil
 		}
 	}
+	if prop.ReadOnly() {
+		return nil, readOnlyPropertyErr(prop.Key())
+	}
 	val, err := prop.Convert(strVal)
 	if err != nil {
 		return nil, SanitizePropertyConversionError(prop.Key(), strVal, err)
@@ -251,6 +254,9 @@ func (cs *ConnectionState) setValue(extension, name, value string, context Conte
 				return status.Errorf(codes.InvalidArgument, "variable %q is read-only", name)
 			}
 		}
+	}
+	if prop.ReadOnly() {
+		return readOnlyPropertyErr(prop.Key())
 	}
 	// The special value null (or NULL) is used to set a connection property to the null value of the property (the
 	// property's default value).
