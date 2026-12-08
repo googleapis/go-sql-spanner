@@ -2273,51 +2273,73 @@ func TestConnectorClose_IdempotentAndDoesNotCorruptReplacement(t *testing.T) {
 	_ = secondConnector.Close()
 }
 
-func TestNewOrCachedConnector_EmulatorTimeoutDoesNotBlockOtherDSN(t *testing.T) {
+func TestNewOrCachedConnector_EmulatorConfigDoesNotBlockOtherDSN(t *testing.T) {
 	t.Parallel()
+
+	mockServer, _, cleanup := setupMockAdminServer(t)
+	defer cleanup()
+
+	createInstanceEntered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	var hasDeadline bool
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseSlow)
+		})
+	}
+	mockServer.createInstanceHook = func(ctx context.Context) error {
+		enteredOnce.Do(func() {
+			_, hasDeadline = ctx.Deadline()
+			close(createInstanceEntered)
+		})
+		select {
+		case <-releaseSlow:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 
 	driverInstance := &Driver{
 		connectors:          make(map[string]*connector),
 		connectorUsageCount: make(map[string]int),
 	}
 
-	slowDSN := "projects/test-project/instances/test-instance/databases/test-database;auto_config_emulator=true;connect_timeout=250ms;endpoint=127.0.0.1:1"
+	slowDSN := fmt.Sprintf(
+		"projects/test-project/instances/test-instance/databases/test-database;auto_config_emulator=true;endpoint=%s",
+		mockServer.address,
+	)
 	fastDSN := "projects/test-project/instances/test-instance/databases/other-database"
 
-	slowStarted := make(chan struct{})
-	var slowStartedOnce sync.Once
-	driverInstance.connectorCreationBarrier = func() {
-		slowStartedOnce.Do(func() {
-			close(slowStarted)
-		})
-	}
-
 	slowDone := make(chan struct{})
-	fastDone := make(chan struct{})
+	var slowConnector *connector
 	var slowErr error
-	var fastConnector *connector
-	var fastErr error
-
 	go func() {
-		_, slowErr = newOrCachedConnector(driverInstance, slowDSN)
+		slowConnector, slowErr = newOrCachedConnector(driverInstance, slowDSN)
 		close(slowDone)
 	}()
-
-	// Wait until the slow DSN has entered connector creation.
-	<-slowStarted
-
-	go func() {
-		fastConnector, fastErr = newOrCachedConnector(driverInstance, fastDSN)
-		close(fastDone)
+	defer func() {
+		release()
+		<-slowDone
+		if slowConnector != nil {
+			_ = slowConnector.Close()
+		}
 	}()
 
+	// Wait until slowDSN is parked inside the emulator's CreateInstance RPC.
 	select {
-	case <-fastDone:
-		// Fast DSN completed without being blocked by the slow DSN.
-	case <-time.After(150 * time.Millisecond):
-		t.Fatalf("fast DSN was blocked by slow DSN emulator configuration")
+	case <-createInstanceEntered:
+	case <-slowDone:
+		t.Fatalf("slow DSN exited before entering CreateInstance: %v", slowErr)
+	}
+	if g, w := hasDeadline, true; g != w {
+		t.Errorf("emulator context deadline presence mismatch\nGot:  %v\nWant: %v", g, w)
 	}
 
+	// Opening an unrelated DSN must complete while slowDSN is still blocked in CreateInstance.
+	fastConnector, fastErr := newOrCachedConnector(driverInstance, fastDSN)
 	if fastErr != nil {
 		t.Fatalf("unexpected error for fast DSN: %v", fastErr)
 	}
@@ -2326,18 +2348,64 @@ func TestNewOrCachedConnector_EmulatorTimeoutDoesNotBlockOtherDSN(t *testing.T) 
 	}
 	_ = fastConnector.Close()
 
-	// Wait for slow DSN to finish.
 	select {
 	case <-slowDone:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("timed out waiting for slow DSN to finish")
+		t.Fatalf("expected slow DSN to still be blocked in emulator configuration while fast DSN completed")
+	default:
 	}
 
-	if slowErr == nil {
-		t.Fatalf("expected error for slow DSN, got nil")
+	// Release slowDSN and verify it finishes cleanly.
+	release()
+	<-slowDone
+	if slowErr != nil {
+		t.Fatalf("unexpected error for slow DSN: %v", slowErr)
 	}
-	if !isDeadlineExceeded(slowErr) && status.Code(slowErr) != codes.Unavailable {
-		t.Errorf("unexpected error for slow DSN\nGot:  %v\nWant: deadline exceeded or unavailable", slowErr)
+	if slowConnector == nil {
+		t.Fatalf("expected non-nil slow connector")
+	}
+}
+
+func TestNewOrCachedConnector_EmulatorConnectTimeout(t *testing.T) {
+	t.Parallel()
+
+	mockServer, _, cleanup := setupMockAdminServer(t)
+	defer cleanup()
+
+	mockServer.createInstanceHook = func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	driverInstance := &Driver{
+		connectors:          make(map[string]*connector),
+		connectorUsageCount: make(map[string]int),
+	}
+
+	dsn := fmt.Sprintf(
+		"projects/test-project/instances/test-instance/databases/test-database;auto_config_emulator=true;connect_timeout=50ms;endpoint=%s",
+		mockServer.address,
+	)
+
+	createdConnector, err := newOrCachedConnector(driverInstance, dsn)
+	if err == nil {
+		_ = createdConnector.Close()
+		t.Fatalf("expected timeout error for slow emulator, got nil")
+	}
+	if !isDeadlineExceeded(err) {
+		t.Errorf("unexpected error for slow emulator\nGot:  %v\nWant: context.DeadlineExceeded or codes.DeadlineExceeded", err)
+	}
+
+	cacheKey := dsnCacheKey(dsn)
+	driverInstance.mu.Lock()
+	_, hasConnector := driverInstance.connectors[cacheKey]
+	_, hasUsageCount := driverInstance.connectorUsageCount[cacheKey]
+	driverInstance.mu.Unlock()
+
+	if g, w := hasConnector, false; g != w {
+		t.Errorf("cached connector presence after timeout mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := hasUsageCount, false; g != w {
+		t.Errorf("usage count presence after timeout mismatch\nGot:  %v\nWant: %v", g, w)
 	}
 }
 
@@ -2443,6 +2511,8 @@ func TestCreateDatabase_ContextTimeout(t *testing.T) {
 
 type mockAdminServer struct {
 	mu                    sync.Mutex
+	address               string
+	createInstanceHook    func(ctx context.Context) error
 	createInstanceErr     error
 	createInstanceOp      *longrunningpb.Operation
 	createDatabaseErr     error
@@ -2458,6 +2528,14 @@ type mockInstanceAdminServer struct {
 }
 
 func (s *mockInstanceAdminServer) CreateInstance(ctx context.Context, req *instancepb.CreateInstanceRequest) (*longrunningpb.Operation, error) {
+	s.mock.mu.Lock()
+	hook := s.mock.createInstanceHook
+	s.mock.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.mock.mu.Lock()
 	defer s.mock.mu.Unlock()
 	if s.mock.createInstanceErr != nil {
@@ -2546,6 +2624,7 @@ func setupMockAdminServer(t *testing.T) (*mockAdminServer, []option.ClientOption
 	}
 	grpcServer := grpc.NewServer()
 	mockServer := &mockAdminServer{
+		address:    listener.Addr().String(),
 		operations: make(map[string]*longrunningpb.Operation),
 	}
 	instancepb.RegisterInstanceAdminServer(grpcServer, &mockInstanceAdminServer{mock: mockServer})
