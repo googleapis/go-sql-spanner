@@ -1,58 +1,99 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/subtle"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	gstatus "google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"spannerlib/api"
 	pb "spannerlib/grpc-server/google/spannerlib/v1"
+	"spannerlib/grpc-server/internal/transport"
 )
 
-func main() {
-	if len(os.Args) < 2 {
-		log.Fatalf("Missing gRPC server address\n")
-	}
-	name := os.Args[1]
-	tp := "unix"
-	if len(os.Args) > 2 {
-		tp = os.Args[2]
-	}
-	//
-	if tp == "unix" {
-		defer func() { _ = os.Remove(name) }()
-		// Set up a channel to listen for OS signals that terminate the process,
-		// so we can clean up the temp file in those cases as well.
-		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-		go func() {
-			// Wait for a signal.
-			<-sigs
-			// Delete the temp file.
-			_ = os.Remove(name)
-			os.Exit(0)
-		}()
-	}
+// spannerlib_grpc_server runs the SpannerLib gRPC API as a local sidecar child process
+// for language wrappers (such as Java and .NET).
+//
+// Security and lifecycle model:
+//   - Transport isolation: listens only on a local Unix domain socket (default) or a
+//     loopback TCP address. On Linux and macOS Unix sockets, kernel peer credentials also
+//     verify that the connecting client runs under the same OS user ID as the sidecar.
+//   - Per-session bearer auth: the parent process writes a random bearer token (>= 32
+//     visible ASCII characters) to stdin at startup. Both an InTapHandle and unary/stream
+//     interceptors validate this token in constant time and strip the authorization
+//     metadata before RPC handlers run.
+//   - Parent-bound lifetime: the sidecar monitors stdin until EOF so that when the host
+//     application exits or closes stdin, the server stops and cleans up any auto socket dir.
 
-	lis, err := net.Listen(tp, name)
+const (
+	minAuthTokenLength    = 32
+	maxAuthTokenLineBytes = 4096
+	stdinAuthTimeout      = 5 * time.Second
+	bearerPrefix          = "Bearer "
+)
+
+type serverConfig struct {
+	address        string
+	network        string
+	authTokenStdin bool
+}
+
+type serverOptions struct {
+	authToken      string
+	transportCreds credentials.TransportCredentials
+}
+
+// Launch protocol for wrappers:
+//   - Invoke as: spannerlib_grpc_server [--auth-token-stdin] <address> [network]
+//     (default network is "unix"; "--auth-token-stdin" defaults to true and rejects false).
+//   - Write a single UTF-8/ASCII bearer token line (>= 32 visible ASCII chars, ending in '\n') to
+//     stdin within stdinAuthTimeout, then keep stdin open for the lifetime of the server.
+//   - Read "Starting gRPC server on <address>\n" (UTF-8) from stderr to discover the bound target.
+//   - Send "authorization: Bearer <token>" metadata on every RPC.
+//   - Close stdin (or send SIGINT/SIGTERM) to stop the server and clean up any auto socket dir.
+func main() {
+	cfg, err := parseServerConfig(os.Args[1:])
 	if err != nil {
-		log.Fatalf("failed to listen: %v\n", err)
+		log.Fatalf("%v\n", err)
 	}
-	grpcServer, err := createServer()
+	lis, grpcServer, cleanup, err := prepareServerWithTimeout(cfg, os.Stdin, stdinAuthTimeout)
 	if err != nil {
-		log.Fatalf("failed to create server: %v\n", err)
+		log.Fatalf("%v\n", err)
 	}
+	defer cleanup()
+
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		grpcServer.Stop()
+	}()
+
+	go watchStdinEOF(os.Stdin, func() {
+		grpcServer.Stop()
+	})
+
 	log.Printf("Starting gRPC server on %s\n", lis.Addr().String())
 	err = grpcServer.Serve(lis)
 	if err != nil {
@@ -60,10 +101,247 @@ func main() {
 	}
 }
 
-func createServer() (*grpc.Server, error) {
-	var opts []grpc.ServerOption
-	// Set a max message size that is essentially no limit.
-	opts = append(opts, grpc.MaxRecvMsgSize(math.MaxInt32))
+// watchStdinEOF runs for the lifetime of the server and stops it cleanly if the parent
+// process closes stdin or exits without shutting down the sidecar.
+func watchStdinEOF(stdin io.Reader, onEOF func()) {
+	_, _ = io.Copy(io.Discard, stdin)
+	onEOF()
+}
+
+func parseServerConfig(rawArgs []string) (serverConfig, error) {
+	fs := flag.NewFlagSet("spannerlib_grpc_server", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	// Keep --auth-token-stdin as an explicit flag (defaulting to true and rejecting false).
+	// Wrappers pass this flag first so older binaries without flag support reject it as an
+	// invalid positional argument instead of starting an unauthenticated server.
+	authTokenStdin := fs.Bool("auth-token-stdin", true, "Read a per-session bearer authentication token line from stdin (closing stdin stops the server)")
+	if err := fs.Parse(rawArgs); err != nil {
+		return serverConfig{}, err
+	}
+	args := fs.Args()
+	if len(args) < 1 {
+		return serverConfig{}, errors.New("missing gRPC server address")
+	}
+	if len(args) > 2 {
+		return serverConfig{}, fmt.Errorf("unexpected extra arguments: %v", args[2:])
+	}
+	cfg := serverConfig{
+		address:        args[0],
+		network:        "unix",
+		authTokenStdin: *authTokenStdin,
+	}
+	if len(args) > 1 {
+		cfg.network = args[1]
+	}
+	if err := validateServerConfig(cfg); err != nil {
+		return serverConfig{}, err
+	}
+	return cfg, nil
+}
+
+func validateServerConfig(cfg serverConfig) error {
+	if !cfg.authTokenStdin {
+		return errors.New("authentication token via stdin is required")
+	}
+	return transport.ValidateListenTarget(cfg.network, cfg.address)
+}
+
+func prepareServer(cfg serverConfig, stdin io.Reader) (net.Listener, *grpc.Server, func(), error) {
+	return prepareServerWithTimeout(cfg, stdin, 0)
+}
+
+func prepareServerWithTimeout(cfg serverConfig, stdin io.Reader, timeout time.Duration) (net.Listener, *grpc.Server, func(), error) {
+	if err := validateServerConfig(cfg); err != nil {
+		return nil, nil, nil, err
+	}
+	var opts serverOptions
+	token, err := readAuthTokenWithTimeout(stdin, timeout)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to read authentication token: %w", err)
+	}
+	opts.authToken = token
+	if cfg.network == "unix" && transport.SupportsPeerCred() {
+		opts.transportCreds = transport.NewUnixPeerCreds()
+	}
+	lis, cleanup, err := transport.Listen(cfg.network, cfg.address)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to listen: %w", err)
+	}
+	grpcServer, err := createServerWithOptions(opts)
+	if err != nil {
+		_ = lis.Close()
+		cleanup()
+		return nil, nil, nil, fmt.Errorf("failed to create server: %w", err)
+	}
+	return lis, grpcServer, cleanup, nil
+}
+
+func readAuthTokenWithTimeout(reader io.Reader, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		return readAuthToken(reader)
+	}
+	type result struct {
+		token string
+		err   error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		token, err := readAuthToken(reader)
+		ch <- result{token: token, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.token, res.err
+	case <-timer.C:
+		return "", fmt.Errorf("timed out waiting for authentication token on stdin after %s", timeout)
+	}
+}
+
+func readAuthToken(reader io.Reader) (string, error) {
+	if reader == nil {
+		return "", errors.New("stdin reader must not be nil")
+	}
+	limited := io.LimitReader(reader, maxAuthTokenLineBytes+1)
+	bufReader := bufio.NewReader(limited)
+	line, err := bufReader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("failed reading token from stdin: %w", err)
+	}
+	if len(line) > maxAuthTokenLineBytes {
+		return "", errors.New("authentication token exceeds maximum length")
+	}
+	if err != nil {
+		return "", errors.New("unexpected EOF before newline reading authentication token from stdin")
+	}
+	token := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	if err := validateAuthToken(token); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func validateAuthToken(token string) error {
+	if len(token) < minAuthTokenLength {
+		return fmt.Errorf("authentication token must be at least %d characters", minAuthTokenLength)
+	}
+	if len(token) > maxAuthTokenLineBytes-1 {
+		return errors.New("authentication token exceeds maximum length")
+	}
+	// Allow only visible ASCII so whitespace/control characters cannot split or inject HTTP/2 headers.
+	for i := 0; i < len(token); i++ {
+		if token[i] < 0x21 || token[i] > 0x7e {
+			return errors.New("authentication token must contain only visible non-whitespace ASCII characters")
+		}
+	}
+	return nil
+}
+
+func authenticateMetadata(md metadata.MD, expectedToken string) error {
+	if expectedToken == "" {
+		return gstatus.Error(codes.Unauthenticated, "authentication token not configured")
+	}
+	if md == nil {
+		return gstatus.Error(codes.Unauthenticated, "missing authentication metadata")
+	}
+	// Require a single authorization header so conflicting or duplicate headers cannot bypass checks.
+	values := md.Get("authorization")
+	if len(values) != 1 {
+		return gstatus.Error(codes.Unauthenticated, "missing or invalid authorization metadata")
+	}
+	header := values[0]
+	if !strings.HasPrefix(header, bearerPrefix) {
+		return gstatus.Error(codes.Unauthenticated, "invalid authorization scheme")
+	}
+	providedToken := strings.TrimPrefix(header, bearerPrefix)
+	if subtle.ConstantTimeCompare([]byte(providedToken), []byte(expectedToken)) != 1 {
+		return gstatus.Error(codes.Unauthenticated, "invalid authentication token")
+	}
+	return nil
+}
+
+func authenticateContext(ctx context.Context, expectedToken string) error {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return gstatus.Error(codes.Unauthenticated, "missing authentication metadata")
+	}
+	return authenticateMetadata(md, expectedToken)
+}
+
+// sanitizeAuthContext strips the session bearer token before invoking RPC handlers so
+// downstream code or forwarded metadata cannot access or log it.
+func sanitizeAuthContext(ctx context.Context) context.Context {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok || len(md.Get("authorization")) == 0 {
+		return ctx
+	}
+	sanitized := md.Copy()
+	sanitized.Delete("authorization")
+	return metadata.NewIncomingContext(ctx, sanitized)
+}
+
+type sanitizedServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+var _ grpc.ServerStream = (*sanitizedServerStream)(nil)
+
+func (s *sanitizedServerStream) Context() context.Context {
+	return s.ctx
+}
+
+func bearerAuthTapHandle(expectedToken string) tap.ServerInHandle {
+	return func(ctx context.Context, info *tap.Info) (context.Context, error) {
+		if info == nil {
+			return nil, gstatus.Error(codes.Unauthenticated, "missing authentication metadata")
+		}
+		if err := authenticateMetadata(info.Header, expectedToken); err != nil {
+			return nil, err
+		}
+		return ctx, nil
+	}
+}
+
+func bearerAuthUnaryInterceptor(expectedToken string) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := authenticateContext(ctx, expectedToken); err != nil {
+			return nil, err
+		}
+		return handler(sanitizeAuthContext(ctx), req)
+	}
+}
+
+func bearerAuthStreamInterceptor(expectedToken string) grpc.StreamServerInterceptor {
+	return func(srv any, serverStream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		ctx := serverStream.Context()
+		if err := authenticateContext(ctx, expectedToken); err != nil {
+			return err
+		}
+		return handler(srv, &sanitizedServerStream{
+			ServerStream: serverStream,
+			ctx:          sanitizeAuthContext(ctx),
+		})
+	}
+}
+
+func createServerWithOptions(serverOpts serverOptions) (*grpc.Server, error) {
+	if err := validateAuthToken(serverOpts.authToken); err != nil {
+		return nil, err
+	}
+	opts := []grpc.ServerOption{
+		// Set a max message size that is essentially no limit.
+		grpc.MaxRecvMsgSize(math.MaxInt32),
+		// Check auth in InTapHandle before decoding the request, and also re-check it in
+		// interceptors (which strip authorization headers before handlers run) as an extra safeguard.
+		grpc.InTapHandle(bearerAuthTapHandle(serverOpts.authToken)),
+		grpc.UnaryInterceptor(bearerAuthUnaryInterceptor(serverOpts.authToken)),
+		grpc.StreamInterceptor(bearerAuthStreamInterceptor(serverOpts.authToken)),
+	}
+	if serverOpts.transportCreds != nil {
+		opts = append(opts, grpc.Creds(serverOpts.transportCreds))
+	}
 	grpcServer := grpc.NewServer(opts...)
 
 	server := spannerLibServer{}
@@ -440,7 +718,7 @@ func (s *spannerLibServer) BeginTransaction(ctx context.Context, request *pb.Beg
 	// to this function will be cancelled once the RPC call finishes. That again would cause further calls on
 	// the underlying transaction to fail with a 'Context cancelled' error.
 	txContext := context.WithoutCancel(ctx)
-	err = api.BeginTransaction(txContext, poolId, connId, request.TransactionOptions)
+	err = api.BeginTransactionWithOptions(txContext, poolId, connId, request.TransactionOptions, request.RequestOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +781,7 @@ func (s *spannerLibServer) WriteMutations(ctx context.Context, request *pb.Write
 	if err != nil {
 		return nil, err
 	}
-	resp, err := api.WriteMutations(ctx, poolId, connId, request.Mutations)
+	resp, err := api.WriteMutationsWithOptions(ctx, poolId, connId, request.Mutations, request.RequestOptions)
 	if err != nil {
 		return nil, err
 	}

@@ -17,9 +17,11 @@ package spannerdriver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -471,7 +473,7 @@ type ConnectorConfig struct {
 	// Params contains key/value pairs for commonly used configuration parameters
 	// for connections. The valid values are the same as the parameters that can
 	// be added to a connection string.
-	Params map[string]string
+	Params map[string]string `json:"-"`
 
 	// The initial values for automatic DML batching.
 	// The values in the Params map take precedence above these.
@@ -497,7 +499,6 @@ type ConnectorConfig struct {
 	DecodeToNativeArrays bool
 
 	logger *slog.Logger
-	name   string
 
 	// Configurator is called with the spanner.ClientConfig and []option.ClientOption
 	// that will be used to create connections by the driver.Connector. Use this
@@ -506,8 +507,32 @@ type ConnectorConfig struct {
 	Configurator func(config *spanner.ClientConfig, opts *[]option.ClientOption) `json:"-"`
 }
 
-func (cc *ConnectorConfig) String() string {
-	return cc.name
+// String returns the target Spanner endpoint and database path without any query parameters or credentials.
+func (cc ConnectorConfig) String() string {
+	var dbPath string
+	if cc.Project != "" && cc.Instance != "" && cc.Database != "" {
+		dbPath = fmt.Sprintf("projects/%s/instances/%s/databases/%s", cc.Project, cc.Instance, cc.Database)
+	} else if cc.Database != "" {
+		dbPath = "databases/" + cc.Database
+	}
+	if cc.Host != "" && dbPath != "" {
+		return cc.Host + "/" + dbPath
+	}
+	if dbPath != "" {
+		return dbPath
+	}
+	return cc.Host
+}
+
+// LogValue implements slog.LogValuer so structured loggers (including slog.JSONHandler)
+// emit only the non-secret target endpoint and database path instead of serializing Params.
+func (cc ConnectorConfig) LogValue() slog.Value {
+	return slog.StringValue(cc.String())
+}
+
+func dsnCacheKey(dsn string) string {
+	sum := sha256.Sum256([]byte(dsn))
+	return hex.EncodeToString(sum[:])
 }
 
 // ExtractConnectorConfig extracts a ConnectorConfig for Spanner from the given
@@ -519,7 +544,7 @@ func ExtractConnectorConfig(dsn string) (ConnectorConfig, error) {
 	}
 	match := dsnRegExp.FindStringSubmatch(dsn)
 	if match == nil {
-		return ConnectorConfig{}, spanner.ToSpannerError(status.Errorf(codes.InvalidArgument, "invalid connection string: %s", dsn))
+		return ConnectorConfig{}, spanner.ToSpannerError(status.Error(codes.InvalidArgument, "invalid connection string"))
 	}
 	matches := make(map[string]string)
 	for i, name := range dsnRegExp.SubexpNames() {
@@ -539,7 +564,6 @@ func ExtractConnectorConfig(dsn string) (ConnectorConfig, error) {
 		Instance: matches["INSTANCEGROUP"],
 		Database: matches["DATABASEGROUP"],
 		Params:   params,
-		name:     dsn,
 	}
 	return validateAndConfigureConnector(c, matches)
 }
@@ -547,12 +571,15 @@ func ExtractConnectorConfig(dsn string) (ConnectorConfig, error) {
 func extractPostgresConnectorConfig(dsn string) (ConnectorConfig, error) {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return ConnectorConfig{}, spanner.ToSpannerError(status.Errorf(codes.InvalidArgument, "invalid connection string: %v", err))
+		if urlErr, ok := err.(*url.Error); ok {
+			return ConnectorConfig{}, spanner.ToSpannerError(status.Errorf(codes.InvalidArgument, "invalid connection string: %s: %v", urlErr.Op, urlErr.Err))
+		}
+		return ConnectorConfig{}, spanner.ToSpannerError(status.Error(codes.InvalidArgument, "invalid connection string"))
 	}
 	dbPath := strings.TrimPrefix(u.Path, "/")
 	match := dsnRegExp.FindStringSubmatch(dbPath)
 	if match == nil {
-		return ConnectorConfig{}, spanner.ToSpannerError(status.Errorf(codes.InvalidArgument, "invalid connection string: %s", u.Redacted()))
+		return ConnectorConfig{}, spanner.ToSpannerError(status.Error(codes.InvalidArgument, "invalid connection string"))
 	}
 	matches := make(map[string]string)
 	for i, name := range dsnRegExp.SubexpNames() {
@@ -579,7 +606,6 @@ func extractPostgresConnectorConfig(dsn string) (ConnectorConfig, error) {
 		Instance: matches["INSTANCEGROUP"],
 		Database: matches["DATABASEGROUP"],
 		Params:   params,
-		name:     u.Redacted(),
 	}
 	return validateAndConfigureConnector(c, matches)
 }
@@ -588,7 +614,7 @@ func isOmniConfig(params map[string]string) (bool, error) {
 	if rawType, ok := params[propertyType.Key()]; ok {
 		t, err := parseInstanceType(rawType)
 		if err != nil {
-			return false, err
+			return false, connectionstate.SanitizePropertyConversionError(propertyType.Key(), rawType, err)
 		}
 		return t == spanner.OMNI, nil
 	}
@@ -599,7 +625,7 @@ func isOmniConfig(params map[string]string) (bool, error) {
 	if ok {
 		val, err := connectionstate.ConvertBool(strings.TrimSpace(rawVal))
 		if err != nil {
-			return false, err
+			return false, connectionstate.SanitizePropertyConversionError(propertyIsExperimentalHost.Key(), rawVal, err)
 		}
 		return val, nil
 	}
@@ -644,7 +670,7 @@ func extractConnectorParams(paramsString string) (map[string]string, error) {
 		}
 		keyValue := strings.SplitN(keyValueString, "=", 2)
 		if keyValue == nil || len(keyValue) != 2 {
-			return nil, spanner.ToSpannerError(status.Errorf(codes.InvalidArgument, "invalid connection property: %s", keyValueString))
+			return nil, spanner.ToSpannerError(status.Error(codes.InvalidArgument, "invalid connection property: expected key=value"))
 		}
 		params[strings.ToLower(keyValue[0])] = keyValue[1]
 	}
@@ -679,9 +705,10 @@ type connector struct {
 }
 
 func newOrCachedConnector(driver *Driver, dsn string) (*connector, error) {
+	cacheKey := dsnCacheKey(dsn)
 	// Loop until we obtain an active connector. In the rare event that a
-	// connector is closed concurrently before its usage count can be incremented,
-	// we evict the stale connector and retry.
+	// connector is closed or evicted concurrently before its usage count can
+	// be incremented, we evict the stale connector (if still cached) and retry.
 	for {
 		driver.mu.Lock()
 		if driver.connectors == nil {
@@ -690,31 +717,34 @@ func newOrCachedConnector(driver *Driver, dsn string) (*connector, error) {
 		if driver.connectorUsageCount == nil {
 			driver.connectorUsageCount = make(map[string]int)
 		}
-		if existingConnector := driver.getCachedConnector(dsn, true); existingConnector != nil {
+		if existingConnector := driver.getCachedConnector(cacheKey, true); existingConnector != nil {
 			driver.mu.Unlock()
 			return existingConnector, nil
 		}
 		driver.mu.Unlock()
 
-		connectorInterface, err, _ := driver.singleFlight.Do(dsn, func() (any, error) {
+		connectorInterface, err, _ := driver.singleFlight.Do(cacheKey, func() (any, error) {
 			if driver.connectorCreationBarrier != nil {
 				driver.connectorCreationBarrier()
 			}
 
 			driver.mu.Lock()
-			if existingConnector := driver.getCachedConnector(dsn, false); existingConnector != nil {
+			if existingConnector := driver.getCachedConnector(cacheKey, false); existingConnector != nil {
 				driver.mu.Unlock()
 				return existingConnector, nil
 			}
 			driver.mu.Unlock()
 
-			return driver.createAndCacheConnector(dsn)
+			return driver.createAndCacheConnector(dsn, cacheKey)
 		})
 		if err != nil {
 			return nil, err
 		}
 
-		createdConnector := connectorInterface.(*connector)
+		createdConnector, ok := connectorInterface.(*connector)
+		if !ok || createdConnector == nil {
+			return nil, spanner.ToSpannerError(status.Error(codes.Internal, "unexpected connector type returned during initialization"))
+		}
 		if driver.postSingleFlightBarrier != nil {
 			driver.postSingleFlightBarrier(createdConnector)
 		}
@@ -722,24 +752,24 @@ func newOrCachedConnector(driver *Driver, dsn string) (*connector, error) {
 		createdConnector.closerMu.RLock()
 		isClosed := createdConnector.closed
 		createdConnector.closerMu.RUnlock()
-		if isClosed {
-			if driver.connectors[dsn] == createdConnector {
-				delete(driver.connectors, dsn)
-				delete(driver.connectorUsageCount, dsn)
+		if isClosed || driver.connectors[cacheKey] != createdConnector {
+			if driver.connectors[cacheKey] == createdConnector {
+				delete(driver.connectors, cacheKey)
+				delete(driver.connectorUsageCount, cacheKey)
 			}
 			driver.mu.Unlock()
 			continue
 		}
-		driver.connectorUsageCount[dsn]++
+		driver.connectorUsageCount[cacheKey]++
 		driver.mu.Unlock()
 		return createdConnector, nil
 	}
 }
 
-// getCachedConnector returns an active cached connector for the given DSN if one exists,
+// getCachedConnector returns an active cached connector for the given cache key if one exists,
 // or evicts any stale closed connector found in the cache. Must be called while holding driver.mu.
-func (driver *Driver) getCachedConnector(dsn string, incrementUsage bool) *connector {
-	existingConnector, ok := driver.connectors[dsn]
+func (driver *Driver) getCachedConnector(cacheKey string, incrementUsage bool) *connector {
+	existingConnector, ok := driver.connectors[cacheKey]
 	if !ok {
 		return nil
 	}
@@ -748,16 +778,16 @@ func (driver *Driver) getCachedConnector(dsn string, incrementUsage bool) *conne
 	existingConnector.closerMu.RUnlock()
 	if !isClosed {
 		if incrementUsage {
-			driver.connectorUsageCount[dsn]++
+			driver.connectorUsageCount[cacheKey]++
 		}
 		return existingConnector
 	}
-	delete(driver.connectors, dsn)
-	delete(driver.connectorUsageCount, dsn)
+	delete(driver.connectors, cacheKey)
+	delete(driver.connectorUsageCount, cacheKey)
 	return nil
 }
 
-func (driver *Driver) createAndCacheConnector(dsn string) (*connector, error) {
+func (driver *Driver) createAndCacheConnector(dsn, cacheKey string) (*connector, error) {
 	connectorConfig, err := ExtractConnectorConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -766,10 +796,13 @@ func (driver *Driver) createAndCacheConnector(dsn string) (*connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	createdConnector.cacheKey = dsn
+	createdConnector.cacheKey = cacheKey
 
 	driver.mu.Lock()
-	driver.connectors[dsn] = createdConnector
+	if driver.connectors == nil {
+		driver.connectors = make(map[string]*connector)
+	}
+	driver.connectors[cacheKey] = createdConnector
 	driver.mu.Unlock()
 
 	return createdConnector, nil
@@ -1014,7 +1047,7 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 	} else {
 		logger = connectorConfig.logger
 	}
-	logger = logger.With("config", &connectorConfig)
+	logger = logger.With("config", connectorConfig.String())
 	if config.Type == spanner.OMNI {
 		assignPropertyValueIfExists(state, propertyCaCertFile, &config.CaCertificateFile)
 		assignPropertyValueIfExists(state, propertyClientCertFile, &config.ClientCertificateFile)
@@ -1043,6 +1076,20 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 		var err error
 		if opts, err = configureEmulator(&connectorConfig, state, opts); err != nil {
 			return nil, err
+		}
+	}
+
+	// Remove sensitive properties now that they have been applied to the client configuration so
+	// individual connections never inherit credentials or private keys in their connection state.
+	//
+	// While the connector is open, client options, TLS config, and Params stay on the connector so
+	// Spanner clients can be lazily created and recreated, and parsed config remains inspectable;
+	// Params is never exposed through logging, JSON, or SQL, and all of these fields are cleared on close.
+	for _, prop := range connectionProperties {
+		if prop.IsSensitive() {
+			// Delete the property rather than clearing its value: ClearValue() would preserve
+			// the secret in resetValue, which would resurrect it upon connection reset.
+			delete(initialPropertyValues, prop.Key())
 		}
 	}
 
@@ -1361,7 +1408,13 @@ func (c *connector) close() error {
 
 	c.clientMu.Lock()
 	defer c.clientMu.Unlock()
-	return c.closeClients()
+	err := c.closeClients()
+	c.options = nil
+	c.spannerClientConfig = spanner.ClientConfig{}
+	c.initialPropertyValues = nil
+	c.connectorConfig.Params = nil
+	c.connectorConfig.Configurator = nil
+	return err
 }
 
 // Closes the underlying clients.
@@ -1608,6 +1661,15 @@ type ReadWriteTransactionOptions struct {
 	DisableInternalRetries bool
 }
 
+type txOptionsContextKey struct{}
+
+type txOptionsCarrier struct {
+	readWriteOptions     *ReadWriteTransactionOptions
+	readOnlyOptions      *ReadOnlyTransactionOptions
+	batchReadOnlyOptions *BatchReadOnlyTransactionOptions
+	applied              bool
+}
+
 // BeginReadWriteTransaction begins a read/write transaction on a Spanner database.
 // This function allows more options to be passed in that the generic sql.DB.BeginTx
 // function.
@@ -1616,36 +1678,8 @@ type ReadWriteTransactionOptions struct {
 // the transaction. Failure to do so will cause the connection that is used for
 // the transaction to be leaked.
 func BeginReadWriteTransaction(ctx context.Context, db *sql.DB, options ReadWriteTransactionOptions) (*sql.Tx, error) {
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := withTransactionCloseFunc(conn, func() {
-		// Close the connection asynchronously, as the transaction will still
-		// be active when we hit this point.
-		go conn.Close()
-	}); err != nil {
-		return nil, err
-	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{})
-	if err := withTempReadWriteTransactionOptions(conn, &options); err != nil {
-		return nil, err
-	}
-	if err != nil {
-		return nil, err
-	}
-	return tx, nil
-}
-
-func withTempReadWriteTransactionOptions(conn *sql.Conn, options *ReadWriteTransactionOptions) error {
-	return conn.Raw(func(driverConn any) error {
-		spannerConn, ok := driverConn.(SpannerConn)
-		if !ok {
-			// It is not a Spanner connection.
-			return spanner.ToSpannerError(status.Error(codes.FailedPrecondition, "This function can only be used with a Spanner connection"))
-		}
-		spannerConn.setReadWriteTransactionOptions(options)
-		return nil
+	return beginTransactionWithOptions(ctx, db, &sql.TxOptions{}, &txOptionsCarrier{
+		readWriteOptions: &options,
 	})
 }
 
@@ -1664,55 +1698,21 @@ type ReadOnlyTransactionOptions struct {
 // the transaction. Failure to do so will cause the connection that is used for
 // the transaction to be leaked.
 func BeginReadOnlyTransaction(ctx context.Context, db *sql.DB, options ReadOnlyTransactionOptions) (*sql.Tx, error) {
-	conn, err := db.Conn(ctx)
+	return beginTransactionWithOptions(ctx, db, &sql.TxOptions{ReadOnly: true}, &txOptionsCarrier{
+		readOnlyOptions: &options,
+	})
+}
+
+func beginTransactionWithOptions(ctx context.Context, db *sql.DB, txOpts *sql.TxOptions, carrier *txOptionsCarrier) (*sql.Tx, error) {
+	tx, err := db.BeginTx(context.WithValue(ctx, txOptionsContextKey{}, carrier), txOpts)
 	if err != nil {
 		return nil, err
 	}
-	if err := withTransactionCloseFunc(conn, func() {
-		// Close the connection asynchronously, as the transaction will still
-		// be active when we hit this point.
-		go conn.Close()
-	}); err != nil {
-		return nil, err
-	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err := withTempReadOnlyTransactionOptions(conn, &options); err != nil {
-		return nil, err
-	}
-	if err != nil {
-		clearTempReadOnlyTransactionOptions(conn)
-		return nil, err
+	if !carrier.applied {
+		_ = tx.Rollback()
+		return nil, spanner.ToSpannerError(status.Error(codes.FailedPrecondition, "This function can only be used with a Spanner connection"))
 	}
 	return tx, nil
-}
-
-func withTransactionCloseFunc(conn *sql.Conn, close func()) error {
-	return conn.Raw(func(driverConn any) error {
-		spannerConn, ok := driverConn.(SpannerConn)
-		if !ok {
-			// It is not a Spanner connection.
-			return spanner.ToSpannerError(status.Error(codes.FailedPrecondition, "This function can only be used with a Spanner connection"))
-		}
-		spannerConn.withTransactionCloseFunc(close)
-		return nil
-	})
-}
-
-func withTempReadOnlyTransactionOptions(conn *sql.Conn, options *ReadOnlyTransactionOptions) error {
-	return conn.Raw(func(driverConn any) error {
-		spannerConn, ok := driverConn.(SpannerConn)
-		if !ok {
-			// It is not a Spanner connection.
-			return spanner.ToSpannerError(status.Error(codes.FailedPrecondition, "This function can only be used with a Spanner connection"))
-		}
-		spannerConn.setReadOnlyTransactionOptions(options)
-		return nil
-	})
-}
-
-func clearTempReadOnlyTransactionOptions(conn *sql.Conn) {
-	_ = withTempReadOnlyTransactionOptions(conn, nil)
-	_ = conn.Close()
 }
 
 // DmlBatch is used to execute a batch of DML statements on Spanner in a single round-trip.

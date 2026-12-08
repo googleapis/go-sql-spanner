@@ -43,7 +43,7 @@ func (c *conn) executeDDLWithDefaultSequenceKindRetry(ctx context.Context, origi
 			}
 		}
 	} else {
-		c.lastDDLOperationID = op.Name()
+		c.setLastDDLOperationID(op.Name())
 		err = c.waitForDDLOperation(ctx, op.Name(), func(ctx context.Context) error {
 			return op.Wait(ctx)
 		})
@@ -66,7 +66,7 @@ func (c *conn) executeDDLWithDefaultSequenceKindRetry(ctx context.Context, origi
 
 	// If a retry was successfully scheduled
 	if opRetry != nil && retryErr == nil {
-		c.lastDDLOperationID = opRetry.Name()
+		c.setLastDDLOperationID(opRetry.Name())
 		err = c.waitForDDLOperation(ctx, opRetry.Name(), func(ctx context.Context) error {
 			return opRetry.Wait(ctx)
 		})
@@ -109,7 +109,7 @@ func (c *conn) executeDDLWithDefaultSequenceKindRetry(ctx context.Context, origi
 func (c *conn) setDefaultSequenceKind(ctx context.Context, defaultSequenceKind string) error {
 	dbID := c.databaseID()
 	var alterStatement string
-	if c.parser.Dialect == adminpb.DatabaseDialect_POSTGRESQL {
+	if c.isPostgreSQL() {
 		alterStatement = fmt.Sprintf(`ALTER DATABASE "%s" SET spanner.default_sequence_kind = '%s'`, strings.ReplaceAll(dbID, `"`, `""`), defaultSequenceKind)
 	} else {
 		alterStatement = fmt.Sprintf("ALTER DATABASE `%s` SET OPTIONS (default_sequence_kind = '%s')", strings.ReplaceAll(dbID, "`", "``"), defaultSequenceKind)

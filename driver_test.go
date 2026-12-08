@@ -506,7 +506,6 @@ func TestExtractDnsParts(t *testing.T) {
 					t.Errorf("connector Spanner client config mismatch for %q\n%v", tc.input, diff)
 				}
 				actualConfig := conn.connectorConfig
-				actualConfig.name = ""
 				if diff := cmp.Diff(actualConfig, tc.wantConnectorConfig, cmp.AllowUnexported(ConnectorConfig{})); diff != "" {
 					t.Errorf("actual connector config mismatch for %q\n%v", tc.input, diff)
 				}
@@ -950,7 +949,6 @@ func TestOmniConnectorConfig(t *testing.T) {
 				t.Errorf("connector Spanner client config mismatch for %q\n%v", tc.input, diff)
 			}
 			actualConfig := conn.connectorConfig
-			actualConfig.name = ""
 			if diff := cmp.Diff(actualConfig, tc.wantConnectorConfig, cmp.AllowUnexported(ConnectorConfig{})); diff != "" {
 				t.Errorf("actual connector config mismatch for %q\n%v", tc.input, diff)
 			}
@@ -1699,6 +1697,7 @@ func TestNewOrCachedConnector_ConcurrentSameDSN(t *testing.T) {
 		connectorUsageCount: make(map[string]int),
 	}
 	dsn := "projects/test-project/instances/test-instance/databases/test-database"
+	cacheKey := dsnCacheKey(dsn)
 	concurrentCalls := 50
 
 	// Use a creation barrier to guarantee that goroutine 0 pauses inside
@@ -1761,8 +1760,8 @@ func TestNewOrCachedConnector_ConcurrentSameDSN(t *testing.T) {
 	}
 
 	driverInstance.mu.Lock()
-	usageCount := driverInstance.connectorUsageCount[dsn]
-	registeredConnector := driverInstance.connectors[dsn]
+	usageCount := driverInstance.connectorUsageCount[cacheKey]
+	registeredConnector := driverInstance.connectors[cacheKey]
 	driverInstance.mu.Unlock()
 
 	if g, w := usageCount, concurrentCalls; g != w {
@@ -1783,8 +1782,8 @@ func TestNewOrCachedConnector_ConcurrentSameDSN(t *testing.T) {
 	waitGroup.Wait()
 
 	driverInstance.mu.Lock()
-	finalUsageCount, hasUsageCount := driverInstance.connectorUsageCount[dsn]
-	_, hasConnector := driverInstance.connectors[dsn]
+	finalUsageCount, hasUsageCount := driverInstance.connectorUsageCount[cacheKey]
+	_, hasConnector := driverInstance.connectors[cacheKey]
 	driverInstance.mu.Unlock()
 
 	if hasUsageCount {
@@ -1925,10 +1924,11 @@ func TestNewOrCachedConnector_InFlightCacheHit(t *testing.T) {
 	<-barrierHit
 
 	// Populate cache while goroutine 1 is at the barrier.
-	dummyConnector := &connector{cacheKey: dsn, driver: driverInstance}
+	cacheKey := dsnCacheKey(dsn)
+	dummyConnector := &connector{cacheKey: cacheKey, driver: driverInstance}
 	driverInstance.mu.Lock()
-	driverInstance.connectors[dsn] = dummyConnector
-	driverInstance.connectorUsageCount[dsn] = 1
+	driverInstance.connectors[cacheKey] = dummyConnector
+	driverInstance.connectorUsageCount[cacheKey] = 1
 	driverInstance.mu.Unlock()
 
 	// Unblock goroutine 1.
@@ -1987,10 +1987,11 @@ func TestNewOrCachedConnector_InFlightCacheHitClosed(t *testing.T) {
 	<-barrierHit
 
 	// Populate cache with a closed connector while at the barrier.
-	dummyClosedConnector := &connector{cacheKey: dsn, driver: driverInstance, closed: true}
+	cacheKey := dsnCacheKey(dsn)
+	dummyClosedConnector := &connector{cacheKey: cacheKey, driver: driverInstance, closed: true}
 	driverInstance.mu.Lock()
-	driverInstance.connectors[dsn] = dummyClosedConnector
-	driverInstance.connectorUsageCount[dsn] = 1
+	driverInstance.connectors[cacheKey] = dummyClosedConnector
+	driverInstance.connectorUsageCount[cacheKey] = 1
 	driverInstance.mu.Unlock()
 
 	// Unblock goroutine. The inner check will detect the closed connector, evict it, and create a fresh one.
@@ -2040,6 +2041,91 @@ func TestNewOrCachedConnector_RetryWhenClosed(t *testing.T) {
 	_ = connectorInstance.Close()
 }
 
+func TestNewOrCachedConnector_RetryWhenEvictedBeforeClose(t *testing.T) {
+	t.Parallel()
+
+	driverInstance := &Driver{}
+	dsn := "projects/test-project/instances/test-instance/databases/test-database"
+	cacheKey := dsnCacheKey(dsn)
+
+	var evictedConnector *connector
+	var evictOnce sync.Once
+	driverInstance.postSingleFlightBarrier = func(createdConnector *connector) {
+		evictOnce.Do(func() {
+			evictedConnector = createdConnector
+			driverInstance.mu.Lock()
+			delete(driverInstance.connectors, cacheKey)
+			delete(driverInstance.connectorUsageCount, cacheKey)
+			driverInstance.mu.Unlock()
+		})
+	}
+
+	connectorInstance, err := newOrCachedConnector(driverInstance, dsn)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if connectorInstance == nil {
+		t.Fatalf("expected non-nil connector")
+	}
+	if g, w := connectorInstance == evictedConnector, false; g != w {
+		t.Errorf("returned evicted connector mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	driverInstance.mu.Lock()
+	cachedConnector := driverInstance.connectors[cacheKey]
+	usageCount := driverInstance.connectorUsageCount[cacheKey]
+	driverInstance.mu.Unlock()
+
+	if g, w := cachedConnector, connectorInstance; g != w {
+		t.Errorf("cached connector mismatch\nGot:  %p\nWant: %p", g, w)
+	}
+	if g, w := usageCount, 1; g != w {
+		t.Errorf("usage count mismatch\nGot:  %d\nWant: %d", g, w)
+	}
+	_ = connectorInstance.Close()
+}
+
+func TestNewOrCachedConnector_RetryReturnsReplacementPostSingleFlight(t *testing.T) {
+	t.Parallel()
+
+	driverInstance := &Driver{}
+	dsn := "projects/test-project/instances/test-instance/databases/test-database"
+	cacheKey := dsnCacheKey(dsn)
+	replacementConnector := &connector{cacheKey: cacheKey, driver: driverInstance, logger: noopLogger}
+
+	var replaceOnce sync.Once
+	driverInstance.postSingleFlightBarrier = func(_ *connector) {
+		replaceOnce.Do(func() {
+			driverInstance.mu.Lock()
+			driverInstance.connectors[cacheKey] = replacementConnector
+			driverInstance.connectorUsageCount[cacheKey] = 1
+			driverInstance.mu.Unlock()
+		})
+	}
+
+	connectorInstance, err := newOrCachedConnector(driverInstance, dsn)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if g, w := connectorInstance, replacementConnector; g != w {
+		t.Errorf("returned connector mismatch\nGot:  %p\nWant: %p", g, w)
+	}
+
+	driverInstance.mu.Lock()
+	cachedConnector := driverInstance.connectors[cacheKey]
+	usageCount := driverInstance.connectorUsageCount[cacheKey]
+	driverInstance.mu.Unlock()
+
+	if g, w := cachedConnector, replacementConnector; g != w {
+		t.Errorf("cached connector mismatch\nGot:  %p\nWant: %p", g, w)
+	}
+	if g, w := usageCount, 2; g != w {
+		t.Errorf("usage count mismatch\nGot:  %d\nWant: %d", g, w)
+	}
+	_ = connectorInstance.Close()
+	_ = replacementConnector.Close()
+}
+
 func TestNewOrCachedConnector_FastPathSkipsAndEvictsClosed(t *testing.T) {
 	t.Parallel()
 
@@ -2048,11 +2134,12 @@ func TestNewOrCachedConnector_FastPathSkipsAndEvictsClosed(t *testing.T) {
 		connectorUsageCount: make(map[string]int),
 	}
 	dsn := "projects/test-project/instances/test-instance/databases/test-database"
+	cacheKey := dsnCacheKey(dsn)
 
-	dummyClosedConnector := &connector{cacheKey: dsn, driver: driverInstance, closed: true}
+	dummyClosedConnector := &connector{cacheKey: cacheKey, driver: driverInstance, closed: true}
 	driverInstance.mu.Lock()
-	driverInstance.connectors[dsn] = dummyClosedConnector
-	driverInstance.connectorUsageCount[dsn] = 1
+	driverInstance.connectors[cacheKey] = dummyClosedConnector
+	driverInstance.connectorUsageCount[cacheKey] = 1
 	driverInstance.mu.Unlock()
 
 	createdConnector, err := newOrCachedConnector(driverInstance, dsn)
@@ -2105,10 +2192,11 @@ func TestNewOrCachedConnector_RetryDoesNotEvictReplacement(t *testing.T) {
 	<-barrierHit
 
 	// Create and insert replacement connector into cache before unblocking.
-	replacementConnector := &connector{cacheKey: dsn, driver: driverInstance}
+	cacheKey := dsnCacheKey(dsn)
+	replacementConnector := &connector{cacheKey: cacheKey, driver: driverInstance}
 	driverInstance.mu.Lock()
-	driverInstance.connectors[dsn] = replacementConnector
-	driverInstance.connectorUsageCount[dsn] = 1
+	driverInstance.connectors[cacheKey] = replacementConnector
+	driverInstance.connectorUsageCount[cacheKey] = 1
 	driverInstance.mu.Unlock()
 
 	// Clear barrier hook so retry does not pause.
@@ -2134,6 +2222,7 @@ func TestConnectorClose_IdempotentAndDoesNotCorruptReplacement(t *testing.T) {
 		connectorUsageCount: make(map[string]int),
 	}
 	dsn := "projects/test-project/instances/test-instance/databases/test-database"
+	cacheKey := dsnCacheKey(dsn)
 
 	firstConnector, err := newOrCachedConnector(driverInstance, dsn)
 	if err != nil {
@@ -2152,8 +2241,8 @@ func TestConnectorClose_IdempotentAndDoesNotCorruptReplacement(t *testing.T) {
 	}
 
 	driverInstance.mu.Lock()
-	initialUsageCount := driverInstance.connectorUsageCount[dsn]
-	cachedConnector := driverInstance.connectors[dsn]
+	initialUsageCount := driverInstance.connectorUsageCount[cacheKey]
+	cachedConnector := driverInstance.connectors[cacheKey]
 	driverInstance.mu.Unlock()
 
 	if g, w := initialUsageCount, 1; g != w {
@@ -2170,8 +2259,8 @@ func TestConnectorClose_IdempotentAndDoesNotCorruptReplacement(t *testing.T) {
 	}
 
 	driverInstance.mu.Lock()
-	postUsageCount := driverInstance.connectorUsageCount[dsn]
-	postCachedConnector := driverInstance.connectors[dsn]
+	postUsageCount := driverInstance.connectorUsageCount[cacheKey]
+	postCachedConnector := driverInstance.connectors[cacheKey]
 	driverInstance.mu.Unlock()
 
 	if g, w := postUsageCount, 1; g != w {
@@ -2283,9 +2372,8 @@ func TestAutoConfigEmulator_ContextTimeout(t *testing.T) {
 	_, clientOptions, cleanup := setupMockAdminServer(t)
 	defer cleanup()
 
-	expiredContext, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	expiredContext, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	time.Sleep(time.Millisecond)
 
 	err := autoConfigEmulator(
 		expiredContext,
@@ -2334,9 +2422,8 @@ func TestCreateDatabase_ContextTimeout(t *testing.T) {
 	_, clientOptions, cleanup := setupMockAdminServer(t)
 	defer cleanup()
 
-	expiredContext, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	expiredContext, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	time.Sleep(time.Millisecond)
 
 	err := createDatabase(
 		expiredContext,
@@ -2452,6 +2539,7 @@ func (s *mockOperationsServer) GetOperation(ctx context.Context, req *longrunnin
 
 func setupMockAdminServer(t *testing.T) (*mockAdminServer, []option.ClientOption, func()) {
 	t.Helper()
+
 	listener, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatalf("failed to listen on localhost: %v", err)

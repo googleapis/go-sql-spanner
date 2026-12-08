@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/base64"
@@ -10,10 +11,15 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
@@ -24,13 +30,18 @@ import (
 	"github.com/googleapis/go-sql-spanner/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	pb "spannerlib/grpc-server/google/spannerlib/v1"
+	"spannerlib/grpc-server/internal/transport"
 )
 
 func TestCreatePool(t *testing.T) {
@@ -2432,6 +2443,255 @@ func TestExecuteBatchWithRequestOptions(t *testing.T) {
 	}
 }
 
+func testInsertMutationGroup() *sppb.BatchWriteRequest_MutationGroup {
+	return &sppb.BatchWriteRequest_MutationGroup{
+		Mutations: []*sppb.Mutation{
+			{Operation: &sppb.Mutation_Update{
+				Update: &sppb.Mutation_Write{
+					Table:   "my_table",
+					Columns: []string{"id", "value"},
+					Values: []*structpb.ListValue{
+						{Values: []*structpb.Value{
+							structpb.NewStringValue("1"),
+							structpb.NewStringValue("One"),
+						}},
+					},
+				},
+			}},
+		},
+	}
+}
+
+func TestWriteMutationsWithRequestOptions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	server, teardown := setupMockSpannerServer(t)
+	defer teardown()
+	dsn := fmt.Sprintf("%s/projects/p/instances/i/databases/d?useplaintext=true", server.Address)
+
+	client, cleanup := startTestSpannerLibServer(t)
+	defer cleanup()
+
+	for _, tp := range []string{"unary", "bidi"} {
+		t.Run(tp, func(t *testing.T) {
+			pool, err := client.CreatePool(ctx, &pb.CreatePoolRequest{ConnectionString: dsn})
+			if err != nil {
+				t.Fatalf("failed to create pool: %v", err)
+			}
+			defer func() { _, _ = client.ClosePool(ctx, pool) }()
+			connection, err := client.CreateConnection(ctx, &pb.CreateConnectionRequest{Pool: pool})
+			if err != nil {
+				t.Fatalf("failed to create connection: %v", err)
+			}
+
+			req := &pb.WriteMutationsRequest{
+				Connection: connection,
+				Mutations:  testInsertMutationGroup(),
+				RequestOptions: &sppb.RequestOptions{
+					TransactionTag: "grpc_mut_tx",
+					Priority:       sppb.RequestOptions_PRIORITY_LOW,
+				},
+			}
+			if tp == "unary" {
+				if _, err := client.WriteMutations(ctx, req); err != nil {
+					t.Fatalf("WriteMutations failed: %v", err)
+				}
+			} else {
+				stream, err := client.ConnectionStream(ctx)
+				if err != nil {
+					t.Fatalf("ConnectionStream failed: %v", err)
+				}
+				if err := stream.Send(&pb.ConnectionStreamRequest{
+					Request: &pb.ConnectionStreamRequest_WriteMutationsRequest{WriteMutationsRequest: req},
+				}); err != nil {
+					t.Fatalf("Send WriteMutations failed: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("Recv WriteMutations failed: %v", err)
+				}
+				_ = stream.CloseSend()
+			}
+
+			// Verify options do not leak onto subsequent Execute.
+			if _, err := client.Execute(ctx, &pb.ExecuteRequest{
+				Connection:        connection,
+				ExecuteSqlRequest: &sppb.ExecuteSqlRequest{Sql: testutil.UpdateBarSetFoo},
+			}); err != nil {
+				t.Fatalf("subsequent Execute failed: %v", err)
+			}
+
+			requests := server.TestSpanner.DrainRequestsFromServer()
+			commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&sppb.CommitRequest{}))
+			if g, w := len(commitRequests), 2; g != w {
+				t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			commitReq := commitRequests[0].(*sppb.CommitRequest)
+			if g, w := commitReq.RequestOptions.GetTransactionTag(), "grpc_mut_tx"; g != w {
+				t.Errorf("commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := commitReq.RequestOptions.GetPriority(), sppb.RequestOptions_PRIORITY_LOW; g != w {
+				t.Errorf("commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			secondCommitReq := commitRequests[1].(*sppb.CommitRequest)
+			if g, w := secondCommitReq.RequestOptions.GetTransactionTag(), ""; g != w {
+				t.Errorf("second commit leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := secondCommitReq.RequestOptions.GetPriority(), sppb.RequestOptions_PRIORITY_UNSPECIFIED; g != w {
+				t.Errorf("second commit leaked priority\nGot:  %v\nWant: %v", g, w)
+			}
+			execRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&sppb.ExecuteSqlRequest{}))
+			if g, w := len(execRequests), 1; g != w {
+				t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := execRequests[0].(*sppb.ExecuteSqlRequest).RequestOptions.GetTransactionTag(), ""; g != w {
+				t.Errorf("leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := execRequests[0].(*sppb.ExecuteSqlRequest).RequestOptions.GetPriority(), sppb.RequestOptions_PRIORITY_UNSPECIFIED; g != w {
+				t.Errorf("leaked priority\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestBeginTransactionWithRequestOptions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	server, teardown := setupMockSpannerServer(t)
+	defer teardown()
+	dsn := fmt.Sprintf("%s/projects/p/instances/i/databases/d?useplaintext=true", server.Address)
+
+	client, cleanup := startTestSpannerLibServer(t)
+	defer cleanup()
+
+	for _, tp := range []string{"unary", "bidi"} {
+		t.Run(tp, func(t *testing.T) {
+			pool, err := client.CreatePool(ctx, &pb.CreatePoolRequest{ConnectionString: dsn})
+			if err != nil {
+				t.Fatalf("failed to create pool: %v", err)
+			}
+			defer func() { _, _ = client.ClosePool(ctx, pool) }()
+			connection, err := client.CreateConnection(ctx, &pb.CreateConnectionRequest{Pool: pool})
+			if err != nil {
+				t.Fatalf("failed to create connection: %v", err)
+			}
+
+			beginReq := &pb.BeginTransactionRequest{
+				Connection:         connection,
+				TransactionOptions: &sppb.TransactionOptions{},
+				RequestOptions: &sppb.RequestOptions{
+					TransactionTag: "grpc_begin_tx",
+					Priority:       sppb.RequestOptions_PRIORITY_HIGH,
+				},
+			}
+			batchReq := &sppb.ExecuteBatchDmlRequest{
+				Statements: []*sppb.ExecuteBatchDmlRequest_Statement{
+					{Sql: testutil.UpdateBarSetFoo},
+				},
+				RequestOptions: &sppb.RequestOptions{
+					RequestTag: "grpc_batch_req",
+				},
+			}
+			mutReq := &pb.WriteMutationsRequest{
+				Connection: connection,
+				Mutations:  testInsertMutationGroup(),
+				RequestOptions: &sppb.RequestOptions{
+					TransactionTag: "grpc_begin_tx",
+					Priority:       sppb.RequestOptions_PRIORITY_HIGH,
+				},
+			}
+			if tp == "unary" {
+				if _, err := client.BeginTransaction(ctx, beginReq); err != nil {
+					t.Fatalf("BeginTransaction failed: %v", err)
+				}
+				if _, err := client.ExecuteBatch(ctx, &pb.ExecuteBatchRequest{
+					Connection:             connection,
+					ExecuteBatchDmlRequest: batchReq,
+				}); err != nil {
+					t.Fatalf("ExecuteBatch failed: %v", err)
+				}
+				if _, err := client.WriteMutations(ctx, mutReq); err != nil {
+					t.Fatalf("in-tx WriteMutations failed: %v", err)
+				}
+				if _, err := client.Commit(ctx, connection); err != nil {
+					t.Fatalf("Commit failed: %v", err)
+				}
+			} else {
+				stream, err := client.ConnectionStream(ctx)
+				if err != nil {
+					t.Fatalf("ConnectionStream failed: %v", err)
+				}
+				if err := stream.Send(&pb.ConnectionStreamRequest{
+					Request: &pb.ConnectionStreamRequest_BeginTransactionRequest{BeginTransactionRequest: beginReq},
+				}); err != nil {
+					t.Fatalf("Send BeginTransaction failed: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("Recv BeginTransaction failed: %v", err)
+				}
+				if err := stream.Send(&pb.ConnectionStreamRequest{
+					Request: &pb.ConnectionStreamRequest_ExecuteBatchRequest{
+						ExecuteBatchRequest: &pb.ExecuteBatchRequest{
+							Connection:             connection,
+							ExecuteBatchDmlRequest: batchReq,
+						},
+					},
+				}); err != nil {
+					t.Fatalf("Send ExecuteBatch failed: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("Recv ExecuteBatch failed: %v", err)
+				}
+				if err := stream.Send(&pb.ConnectionStreamRequest{
+					Request: &pb.ConnectionStreamRequest_WriteMutationsRequest{WriteMutationsRequest: mutReq},
+				}); err != nil {
+					t.Fatalf("Send in-tx WriteMutations failed: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("Recv in-tx WriteMutations failed: %v", err)
+				}
+				if err := stream.Send(&pb.ConnectionStreamRequest{
+					Request: &pb.ConnectionStreamRequest_CommitRequest{CommitRequest: connection},
+				}); err != nil {
+					t.Fatalf("Send Commit failed: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("Recv Commit failed: %v", err)
+				}
+				_ = stream.CloseSend()
+			}
+
+			requests := server.TestSpanner.DrainRequestsFromServer()
+			batchRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&sppb.ExecuteBatchDmlRequest{}))
+			if g, w := len(batchRequests), 1; g != w {
+				t.Fatalf("ExecuteBatchDmlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			gotBatch := batchRequests[0].(*sppb.ExecuteBatchDmlRequest)
+			if g, w := gotBatch.RequestOptions.GetRequestTag(), "grpc_batch_req"; g != w {
+				t.Errorf("batch request tag mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := gotBatch.RequestOptions.GetTransactionTag(), "grpc_begin_tx"; g != w {
+				t.Errorf("batch transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&sppb.CommitRequest{}))
+			if g, w := len(commitRequests), 1; g != w {
+				t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			commitReq := commitRequests[0].(*sppb.CommitRequest)
+			if g, w := commitReq.RequestOptions.GetTransactionTag(), "grpc_begin_tx"; g != w {
+				t.Errorf("commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := commitReq.RequestOptions.GetPriority(), sppb.RequestOptions_PRIORITY_HIGH; g != w {
+				t.Errorf("commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := len(commitReq.Mutations), 1; g != w {
+				t.Errorf("commit mutation count mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
 func createInt64Slice(n int) []int64 {
 	res := make([]int64, n)
 	for i := 0; i < n; i++ {
@@ -2440,7 +2700,22 @@ func createInt64Slice(n int) []int64 {
 	return res
 }
 
+type testBearerCredentials struct {
+	token string
+}
+
+var _ credentials.PerRPCCredentials = testBearerCredentials{}
+
+func (c testBearerCredentials) GetRequestMetadata(_ context.Context, _ ...string) (map[string]string, error) {
+	return map[string]string{"authorization": bearerPrefix + c.token}, nil
+}
+
+func (c testBearerCredentials) RequireTransportSecurity() bool {
+	return false
+}
+
 func startTestSpannerLibServer(t *testing.T) (client pb.SpannerLibClient, cleanup func()) {
+	t.Helper()
 	var tp string
 	var name string
 	var protocol string
@@ -2458,7 +2733,8 @@ func startTestSpannerLibServer(t *testing.T) (client pb.SpannerLibClient, cleanu
 		t.Fatalf("failed to listen: %v\n", err)
 	}
 	addr := lis.Addr().String()
-	grpcServer, err := createServer()
+	const testToken = "0123456789abcdef0123456789abcdef"
+	grpcServer, err := createServerWithOptions(serverOptions{authToken: testToken})
 	if err != nil {
 		t.Fatalf("failed to create server: %v\n", err)
 	}
@@ -2466,7 +2742,9 @@ func startTestSpannerLibServer(t *testing.T) (client pb.SpannerLibClient, cleanu
 
 	conn, err := grpc.NewClient(
 		fmt.Sprintf("%s%s", protocol, addr),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithPerRPCCredentials(testBearerCredentials{token: testToken}),
+	)
 	if err != nil {
 		t.Fatalf("failed to create client connection: %v", err)
 	}
@@ -2489,4 +2767,1107 @@ func setupMockSpannerServerWithDialect(t *testing.T, dialect databasepb.Database
 	server, _, serverTeardown := testutil.NewMockedSpannerInMemTestServer(t)
 	server.SetupSelectDialectResult(dialect)
 	return server, serverTeardown
+}
+
+func TestParseServerConfig(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		args    []string
+		want    serverConfig
+		wantErr bool
+	}{
+		{name: "missing args", args: nil, wantErr: true},
+		{name: "unknown flag", args: []string{"--unknown", "auto"}, wantErr: true},
+		{name: "extra trailing args", args: []string{"--auth-token-stdin", "auto", "unix", "extra"}, wantErr: true},
+		{name: "misplaced auth flag after positional args", args: []string{"auto", "unix", "--auth-token-stdin"}, wantErr: true},
+		{name: "tcp explicit auth-token-stdin=false rejected", args: []string{"--auth-token-stdin=false", "localhost:0", "tcp"}, wantErr: true},
+		{name: "tcp4 explicit auth-token-stdin=false rejected", args: []string{"--auth-token-stdin=false", "127.0.0.1:0", "tcp4"}, wantErr: true},
+		{name: "tcp6 explicit auth-token-stdin=false rejected", args: []string{"--auth-token-stdin=false", "[::1]:0", "tcp6"}, wantErr: true},
+		{name: "unix explicit auth-token-stdin=false rejected", args: []string{"--auth-token-stdin=false", "auto", "unix"}, wantErr: true},
+		{name: "unsupported network", args: []string{"--auth-token-stdin", "127.0.0.1:0", "udp"}, wantErr: true},
+		{
+			name: "tcp with auth flag",
+			args: []string{"--auth-token-stdin", "localhost:0", "tcp"},
+			want: serverConfig{address: "localhost:0", network: "tcp", authTokenStdin: true},
+		},
+		{
+			name: "tcp defaults to auth stdin",
+			args: []string{"localhost:0", "tcp"},
+			want: serverConfig{address: "localhost:0", network: "tcp", authTokenStdin: true},
+		},
+		{
+			name: "unix default network with auth flag",
+			args: []string{"--auth-token-stdin", "auto"},
+			want: serverConfig{address: "auto", network: "unix", authTokenStdin: true},
+		},
+		{
+			name: "unix defaults to auth stdin",
+			args: []string{"auto", "unix"},
+			want: serverConfig{address: "auto", network: "unix", authTokenStdin: true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseServerConfig(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseServerConfig(%v) unexpectedly succeeded", tc.args)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseServerConfig(%v) returned unexpected error: %v", tc.args, err)
+			}
+			if g, w := got, tc.want; g != w {
+				t.Errorf("serverConfig mismatch\nGot:  %+v\nWant: %+v", g, w)
+			}
+		})
+	}
+}
+
+func TestPrepareServer_FailureCases(t *testing.T) {
+	t.Parallel()
+
+	validToken := strings.Repeat("a1b2c3d4", 8) + "\n"
+	tests := []struct {
+		name          string
+		cfg           serverConfig
+		stdin         io.Reader
+		wantErrSubstr string
+	}{
+		{
+			name:          "tcp without auth token",
+			cfg:           serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: false},
+			stdin:         strings.NewReader(validToken),
+			wantErrSubstr: "authentication token via stdin is required",
+		},
+		{
+			name:          "unix without auth token",
+			cfg:           serverConfig{address: "auto", network: "unix", authTokenStdin: false},
+			stdin:         strings.NewReader(validToken),
+			wantErrSubstr: "authentication token via stdin is required",
+		},
+		{
+			name:          "unix with empty stdin",
+			cfg:           serverConfig{address: "auto", network: "unix", authTokenStdin: true},
+			stdin:         strings.NewReader(""),
+			wantErrSubstr: "unexpected EOF before newline",
+		},
+		{
+			name:          "unix with short token",
+			cfg:           serverConfig{address: "auto", network: "unix", authTokenStdin: true},
+			stdin:         strings.NewReader("too-short\n"),
+			wantErrSubstr: "at least 32 characters",
+		},
+		{
+			name:          "tcp with empty stdin",
+			cfg:           serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: true},
+			stdin:         strings.NewReader(""),
+			wantErrSubstr: "unexpected EOF before newline",
+		},
+		{
+			name:          "tcp with short token",
+			cfg:           serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: true},
+			stdin:         strings.NewReader("too-short\n"),
+			wantErrSubstr: "at least 32 characters",
+		},
+		{
+			name:          "tcp with stdin error",
+			cfg:           serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: true},
+			stdin:         iotest.ErrReader(errors.New("broken pipe")),
+			wantErrSubstr: "broken pipe",
+		},
+		{
+			name:          "tcp with non-loopback wildcard before stdin read",
+			cfg:           serverConfig{address: "0.0.0.0:0", network: "tcp", authTokenStdin: true},
+			stdin:         iotest.ErrReader(errors.New("should not read stdin")),
+			wantErrSubstr: "non-loopback",
+		},
+		{
+			name:          "tcp with empty host before stdin read",
+			cfg:           serverConfig{address: ":0", network: "tcp", authTokenStdin: true},
+			stdin:         iotest.ErrReader(errors.New("should not read stdin")),
+			wantErrSubstr: "loopback host",
+		},
+		{
+			name:          "unsupported network",
+			cfg:           serverConfig{address: "127.0.0.1:0", network: "udp", authTokenStdin: true},
+			stdin:         iotest.ErrReader(errors.New("should not read stdin")),
+			wantErrSubstr: "unsupported network type",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, srv, cleanup, err := prepareServer(tc.cfg, tc.stdin)
+			if err == nil {
+				srv.Stop()
+				_ = lis.Close()
+				cleanup()
+				t.Fatalf("prepareServer(%+v) unexpectedly succeeded", tc.cfg)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("prepareServer(%+v) error mismatch\nGot:  %v\nWant substring: %q", tc.cfg, err, tc.wantErrSubstr)
+			}
+		})
+	}
+}
+
+func TestPrepareServerWithTimeout_SucceedsBeforeDeadline(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+	lis, srv, cleanup, err := prepareServerWithTimeout(
+		serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: true},
+		strings.NewReader(token+"\n"),
+		15*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("prepareServerWithTimeout failed: %v", err)
+	}
+	srv.Stop()
+	_ = lis.Close()
+	cleanup()
+}
+
+func TestPrepareServerWithTimeout_TimesOutOnBlockedStdin(t *testing.T) {
+	t.Parallel()
+
+	reader, writer := io.Pipe()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	lis, srv, cleanup, err := prepareServerWithTimeout(
+		serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: true},
+		reader,
+		time.Nanosecond,
+	)
+	if err == nil {
+		srv.Stop()
+		_ = lis.Close()
+		cleanup()
+		t.Fatal("prepareServerWithTimeout unexpectedly succeeded on blocked stdin")
+	}
+	const wantErrSubstr = "timed out waiting for authentication token"
+	if !strings.Contains(err.Error(), wantErrSubstr) {
+		t.Errorf("timeout error mismatch\nGot:  %v\nWant substring: %q", err, wantErrSubstr)
+	}
+}
+
+func TestWatchStdinEOF_IgnoresStrayBytesAndStopsOnEOF(t *testing.T) {
+	t.Parallel()
+
+	reader, writer := io.Pipe()
+	done := make(chan struct{})
+	go watchStdinEOF(reader, func() {
+		close(done)
+	})
+	if _, err := writer.Write([]byte("extra-bytes\n")); err != nil {
+		t.Fatalf("failed to write stray bytes: %v", err)
+	}
+	// A second synchronous write on an unbuffered io.Pipe proves watchStdinEOF continued reading.
+	if _, err := writer.Write([]byte("more-bytes\n")); err != nil {
+		t.Fatalf("failed to write second chunk: %v", err)
+	}
+	select {
+	case <-done:
+		t.Fatal("watchStdinEOF triggered before EOF")
+	default:
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("failed to close pipe writer: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("watchStdinEOF did not trigger onEOF after stdin closed")
+	}
+	_ = reader.Close()
+}
+
+func TestWatchStdinEOF_StopsOnReadError(t *testing.T) {
+	t.Parallel()
+
+	done := make(chan struct{})
+	go watchStdinEOF(iotest.ErrReader(errors.New("broken pipe")), func() {
+		close(done)
+	})
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("watchStdinEOF did not trigger on read error")
+	}
+}
+
+func TestSanitizeAuthContext_StripsAuthorizationAndPreservesOtherMetadata(t *testing.T) {
+	t.Parallel()
+
+	originalMD := metadata.Pairs("authorization", "Bearer secret-token", "x-custom", "kept-value")
+	ctx := metadata.NewIncomingContext(context.Background(), originalMD)
+	sanitized := sanitizeAuthContext(ctx)
+	md, ok := metadata.FromIncomingContext(sanitized)
+	if !ok {
+		t.Fatal("expected incoming metadata on sanitized context")
+	}
+	if g, w := len(md.Get("authorization")), 0; g != w {
+		t.Errorf("authorization metadata length mismatch\nGot:  %d\nWant: %d", g, w)
+	}
+	if g, w := md.Get("x-custom"), []string{"kept-value"}; !reflect.DeepEqual(g, w) {
+		t.Errorf("preserved metadata mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := originalMD.Get("authorization"), []string{"Bearer secret-token"}; !reflect.DeepEqual(g, w) {
+		t.Errorf("original metadata was mutated\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestSanitizeAuthContext_NoAuthorizationHeaderUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-custom", "value"))
+	if sanitizeAuthContext(ctx) != ctx {
+		t.Error("expected context without authorization header to be returned unchanged")
+	}
+	if sanitizeAuthContext(context.Background()) != context.Background() {
+		t.Error("expected bare background context to be returned unchanged")
+	}
+}
+
+func TestCreateServerWithOptions_InvalidAuthTokenRejected(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{name: "empty token", token: ""},
+		{name: "too short token", token: "short"},
+		{name: "too long token", token: strings.Repeat("a", maxAuthTokenLineBytes)},
+		{name: "whitespace in token", token: "0123456789abcdef 0123456789abcdef"},
+		{name: "newline in token", token: "0123456789abcdef\n0123456789abcdef"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := createServerWithOptions(serverOptions{authToken: tc.token})
+			if err == nil {
+				srv.Stop()
+				t.Fatalf("createServerWithOptions(%q) unexpectedly succeeded", tc.token)
+			}
+		})
+	}
+}
+
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+var _ grpc.ServerStream = (*fakeServerStream)(nil)
+
+func (f *fakeServerStream) Context() context.Context {
+	return f.ctx
+}
+
+func TestAuthenticateMetadata_EdgeCases(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+
+	if g, w := status.Code(authenticateMetadata(nil, token)), codes.Unauthenticated; g != w {
+		t.Errorf("authenticateMetadata(nil) code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := status.Code(authenticateMetadata(metadata.Pairs("authorization", "Bearer "), "")), codes.Unauthenticated; g != w {
+		t.Errorf("authenticateMetadata(empty expected) code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestBearerAuthTapHandle_RejectsMissingAndInvalid(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+
+	tapHandle := bearerAuthTapHandle(token)
+	_, err := tapHandle(context.Background(), nil)
+	if g, w := status.Code(err), codes.Unauthenticated; g != w {
+		t.Errorf("tapHandle(nil) code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	_, err = tapHandle(context.Background(), &tap.Info{Header: metadata.Pairs("authorization", "Bearer wrong")})
+	if g, w := status.Code(err), codes.Unauthenticated; g != w {
+		t.Errorf("tapHandle(wrong token) code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestBearerAuthUnaryInterceptor_AuthAndSanitization(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+
+	unary := bearerAuthUnaryInterceptor(token)
+	_, err := unary(context.Background(), nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+		t.Fatal("unary handler must not be called when unauthenticated")
+		return nil, nil
+	})
+	if g, w := status.Code(err), codes.Unauthenticated; g != w {
+		t.Errorf("unary unauthenticated code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	authCtx := metadata.NewIncomingContext(
+		context.Background(),
+		metadata.Pairs("authorization", "Bearer "+token, "x-trace", "abc"),
+	)
+	resp, err := unary(authCtx, "req", &grpc.UnaryServerInfo{}, func(ctx context.Context, req any) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		if g, w := len(md.Get("authorization")), 0; g != w {
+			t.Errorf("unary handler authorization metadata length mismatch\nGot:  %d\nWant: %d", g, w)
+		}
+		if g, w := md.Get("x-trace"), []string{"abc"}; !reflect.DeepEqual(g, w) {
+			t.Errorf("unary handler x-trace mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatalf("unary valid call unexpected error: %v", err)
+	}
+	if g, w := resp, any("ok"); g != w {
+		t.Errorf("unary response mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestBearerAuthStreamInterceptor_AuthAndSanitization(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+
+	streamInterceptor := bearerAuthStreamInterceptor(token)
+	err := streamInterceptor(nil, &fakeServerStream{ctx: context.Background()}, &grpc.StreamServerInfo{}, func(any, grpc.ServerStream) error {
+		t.Fatal("stream handler must not be called when unauthenticated")
+		return nil
+	})
+	if g, w := status.Code(err), codes.Unauthenticated; g != w {
+		t.Errorf("stream unauthenticated code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	authCtx := metadata.NewIncomingContext(
+		context.Background(),
+		metadata.Pairs("authorization", "Bearer "+token, "x-trace", "abc"),
+	)
+	if err := streamInterceptor(nil, &fakeServerStream{ctx: authCtx}, &grpc.StreamServerInfo{}, func(_ any, stream grpc.ServerStream) error {
+		md, _ := metadata.FromIncomingContext(stream.Context())
+		if g, w := len(md.Get("authorization")), 0; g != w {
+			t.Errorf("stream handler authorization metadata length mismatch\nGot:  %d\nWant: %d", g, w)
+		}
+		if g, w := md.Get("x-trace"), []string{"abc"}; !reflect.DeepEqual(g, w) {
+			t.Errorf("stream handler x-trace mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("stream valid call unexpected error: %v", err)
+	}
+}
+
+func TestPrepareServer_UnknownMethodRejectedWithoutAuth(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+	lis, srv, cleanup, err := prepareServer(
+		serverConfig{address: "127.0.0.1:0", network: "tcp", authTokenStdin: true},
+		strings.NewReader(token+"\n"),
+	)
+	if err != nil {
+		t.Fatalf("prepareServer failed: %v", err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	defer func() {
+		srv.Stop()
+		cleanup()
+	}()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	err = conn.Invoke(context.Background(), "/google.spannerlib.v1.SpannerLib/NonExistentMethod", &pb.InfoRequest{}, &pb.InfoResponse{})
+	if g, w := status.Code(err), codes.Unauthenticated; g != w {
+		t.Errorf("unknown method without auth code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	authCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+token))
+	err = conn.Invoke(authCtx, "/google.spannerlib.v1.SpannerLib/NonExistentMethod", &pb.InfoRequest{}, &pb.InfoResponse{})
+	if g, w := status.Code(err), codes.Unimplemented; g != w {
+		t.Errorf("unknown method with auth code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+var (
+	testServerBinaryOnce sync.Once
+	testServerBinaryDir  string
+	testServerBinaryPath string
+	testServerBinaryErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if testServerBinaryDir != "" {
+		_ = os.RemoveAll(testServerBinaryDir)
+	}
+	os.Exit(code)
+}
+
+func buildTestServerBinary(t *testing.T) string {
+	t.Helper()
+
+	testServerBinaryOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "spannerlib-grpc-server-test-*")
+		if err != nil {
+			testServerBinaryErr = fmt.Errorf("os.MkdirTemp failed: %w", err)
+			return
+		}
+		testServerBinaryDir = dir
+		binPath := filepath.Join(dir, "spannerlib_grpc_server_test")
+		if runtime.GOOS == "windows" {
+			binPath += ".exe"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, ".")
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			testServerBinaryErr = fmt.Errorf("go build failed: %w\n%s", err, out)
+			return
+		}
+		testServerBinaryPath = binPath
+	})
+	if testServerBinaryErr != nil {
+		t.Fatalf("%v", testServerBinaryErr)
+	}
+	return testServerBinaryPath
+}
+
+func startTestServerSubprocess(t *testing.T, timeout time.Duration, target, network, token string) (*exec.Cmd, io.WriteCloser, string) {
+	t.Helper()
+
+	// Build before starting the subprocess timeout so a cold link does not expire cmd.Start.
+	binPath := buildTestServerBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, binPath, "--auth-token-stdin", target, network)
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe failed: %v", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("StderrPipe failed: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdinPipe.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+
+	if _, err := io.WriteString(stdinPipe, token+"\n"); err != nil {
+		t.Fatalf("writing token to subprocess stdin failed: %v", err)
+	}
+
+	const startPrefix = "Starting gRPC server on "
+	reader := bufio.NewReader(stderrPipe)
+	var address string
+	for {
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			t.Fatalf("failed reading startup address from subprocess stderr (line=%q): %v", line, readErr)
+		}
+		if idx := strings.Index(line, startPrefix); idx >= 0 {
+			address = strings.TrimSpace(line[idx+len(startPrefix):])
+			break
+		}
+	}
+	if address == "" {
+		t.Fatal("subprocess printed empty startup address")
+	}
+	return cmd, stdinPipe, address
+}
+
+func TestMainSubprocess_EndToEndLifecycle(t *testing.T) {
+	network := "unix"
+	target := "auto"
+	prefix := "unix://"
+	if runtime.GOOS == "windows" {
+		network = "tcp"
+		target = "127.0.0.1:0"
+		prefix = ""
+	}
+
+	const token = "0123456789abcdef0123456789abcdef"
+	cmd, stdinPipe, address := startTestServerSubprocess(t, 15*time.Second, target, network, token)
+
+	conn, err := grpc.NewClient(prefix+address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := pb.NewSpannerLibClient(conn)
+	_, err = client.Info(context.Background(), &pb.InfoRequest{})
+	if g, w := status.Code(err), codes.Unauthenticated; g != w {
+		t.Errorf("unauthenticated Info code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	authCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+token))
+	if _, err := client.Info(authCtx, &pb.InfoRequest{}); err != nil {
+		t.Fatalf("authenticated Info failed: %v", err)
+	}
+
+	// Closing stdin must trigger watchStdinEOF, server shutdown, and auto UDS directory cleanup.
+	if err := stdinPipe.Close(); err != nil {
+		t.Fatalf("closing subprocess stdin failed: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("subprocess exited with error after stdin EOF: %v", err)
+	}
+	if network == "unix" {
+		if _, err := os.Stat(filepath.Dir(address)); !os.IsNotExist(err) {
+			t.Errorf("subprocess did not clean up socket directory %q (err=%v)", filepath.Dir(address), err)
+		}
+	}
+}
+
+func TestMainSubprocess_StopsOnSIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM is not supported on Windows")
+	}
+
+	const token = "0123456789abcdef0123456789abcdef"
+	cmd, _, address := startTestServerSubprocess(t, 15*time.Second, "auto", "unix", token)
+
+	// Keep stdin open and send SIGTERM: the signal goroutine must exit 0 and remove the socket dir.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("failed to send SIGTERM: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("subprocess exited with error after SIGTERM: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(address)); !os.IsNotExist(err) {
+		t.Errorf("subprocess did not clean up socket directory %q after SIGTERM (err=%v)", filepath.Dir(address), err)
+	}
+}
+
+func TestMainSubprocess_RejectsInvalidFlagsOrMissingToken(t *testing.T) {
+	binPath := buildTestServerBinary(t)
+	const validToken = "0123456789abcdef0123456789abcdef\n"
+	tests := []struct {
+		name          string
+		args          []string
+		stdin         string
+		wantErrSubstr string
+	}{
+		{
+			name:          "auth disabled flag",
+			args:          []string{"--auth-token-stdin=false", "127.0.0.1:0", "tcp"},
+			stdin:         validToken,
+			wantErrSubstr: "authentication token via stdin is required",
+		},
+		{
+			name:          "wildcard tcp host",
+			args:          []string{"--auth-token-stdin", "0.0.0.0:0", "tcp"},
+			stdin:         validToken,
+			wantErrSubstr: "non-loopback",
+		},
+		{
+			name:          "empty stdin eof",
+			args:          []string{"--auth-token-stdin", "127.0.0.1:0", "tcp"},
+			stdin:         "",
+			wantErrSubstr: "unexpected EOF before newline",
+		},
+		{
+			name:          "short token on stdin",
+			args:          []string{"--auth-token-stdin", "127.0.0.1:0", "tcp"},
+			stdin:         "too-short\n",
+			wantErrSubstr: "at least 32 characters",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, binPath, tc.args...)
+			cmd.Stdin = strings.NewReader(tc.stdin)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("subprocess unexpectedly exited 0 for %v (output=%s)", tc.args, out)
+			}
+			if !strings.Contains(string(out), tc.wantErrSubstr) {
+				t.Errorf("subprocess stderr mismatch for %v\nGot:  %s\nWant substring: %q", tc.args, out, tc.wantErrSubstr)
+			}
+		})
+	}
+}
+
+func TestCreateServerWithOptions_StripsAuthorizationMetadataEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef"
+	srv, err := createServerWithOptions(serverOptions{authToken: token})
+	if err != nil {
+		t.Fatalf("createServerWithOptions failed: %v", err)
+	}
+
+	type echoResult struct {
+		hasAuth bool
+		trace   string
+	}
+	unaryGot := make(chan echoResult, 1)
+	streamGot := make(chan echoResult, 1)
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "test.MetadataProbe",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{
+			{
+				MethodName: "ProbeUnary",
+				Handler: func(_ any, ctx context.Context, _ func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+					call := func(innerCtx context.Context, _ any) (any, error) {
+						md, _ := metadata.FromIncomingContext(innerCtx)
+						trace := ""
+						if values := md.Get("x-trace"); len(values) > 0 {
+							trace = values[0]
+						}
+						unaryGot <- echoResult{hasAuth: len(md.Get("authorization")) > 0, trace: trace}
+						return &pb.InfoResponse{}, nil
+					}
+					if interceptor == nil {
+						return call(ctx, nil)
+					}
+					return interceptor(ctx, &pb.InfoRequest{}, &grpc.UnaryServerInfo{FullMethod: "/test.MetadataProbe/ProbeUnary"}, call)
+				},
+			},
+		},
+		Streams: []grpc.StreamDesc{
+			{
+				StreamName:    "ProbeStream",
+				ServerStreams: true,
+				Handler: func(_ any, stream grpc.ServerStream) error {
+					md, _ := metadata.FromIncomingContext(stream.Context())
+					trace := ""
+					if values := md.Get("x-trace"); len(values) > 0 {
+						trace = values[0]
+					}
+					streamGot <- echoResult{hasAuth: len(md.Get("authorization")) > 0, trace: trace}
+					return nil
+				},
+			},
+		},
+	}, struct{}{})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		srv.Stop()
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	authCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+token, "x-trace", "ok"))
+	if err := conn.Invoke(authCtx, "/test.MetadataProbe/ProbeUnary", &pb.InfoRequest{}, &pb.InfoResponse{}); err != nil {
+		t.Fatalf("ProbeUnary failed: %v", err)
+	}
+	res := <-unaryGot
+	if res.hasAuth {
+		t.Error("unary handler still observed authorization metadata after interceptor")
+	}
+	if g, w := res.trace, "ok"; g != w {
+		t.Errorf("unary x-trace mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+
+	stream, err := conn.NewStream(authCtx, &grpc.StreamDesc{StreamName: "ProbeStream", ServerStreams: true}, "/test.MetadataProbe/ProbeStream")
+	if err != nil {
+		t.Fatalf("NewStream failed: %v", err)
+	}
+	_ = stream.CloseSend()
+	_ = stream.RecvMsg(&pb.InfoResponse{})
+	streamResult := <-streamGot
+	if streamResult.hasAuth {
+		t.Error("stream handler still observed authorization metadata after interceptor")
+	}
+	if g, w := streamResult.trace, "ok"; g != w {
+		t.Errorf("stream x-trace mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+}
+
+func TestPrepareServer_UnixAutoEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	if !transport.SupportsPeerCred() {
+		t.Skip("Unix peer credential verification is not supported on this platform")
+	}
+
+	const token = "0123456789abcdef0123456789abcdef"
+	lis, srv, cleanup, err := prepareServer(
+		serverConfig{address: "auto", network: "unix", authTokenStdin: true},
+		strings.NewReader(token+"\n"),
+	)
+	if err != nil {
+		t.Fatalf("prepareServer failed: %v", err)
+	}
+	authTypeCh := make(chan string, 1)
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "test.PeerCredProbe",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{
+			{
+				MethodName: "ProbeAuthType",
+				Handler: func(_ any, ctx context.Context, _ func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+					call := func(innerCtx context.Context, _ any) (any, error) {
+						authType := ""
+						if p, ok := peer.FromContext(innerCtx); ok && p != nil && p.AuthInfo != nil {
+							authType = p.AuthInfo.AuthType()
+						}
+						authTypeCh <- authType
+						return &pb.InfoResponse{}, nil
+					}
+					if interceptor == nil {
+						return call(ctx, nil)
+					}
+					return interceptor(ctx, &pb.InfoRequest{}, &grpc.UnaryServerInfo{FullMethod: "/test.PeerCredProbe/ProbeAuthType"}, call)
+				},
+			},
+		},
+	}, struct{}{})
+	go func() { _ = srv.Serve(lis) }()
+	defer func() {
+		srv.Stop()
+		cleanup()
+	}()
+
+	conn, err := grpc.NewClient("unix://"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := pb.NewSpannerLibClient(conn)
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		wantCode codes.Code
+	}{
+		{name: "rejected without token", ctx: context.Background(), wantCode: codes.Unauthenticated},
+		{
+			name:     "rejected with wrong token",
+			ctx:      metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer wrong-token-0123456789abcdef")),
+			wantCode: codes.Unauthenticated,
+		},
+		{
+			name:     "accepted with valid token",
+			ctx:      metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+token)),
+			wantCode: codes.OK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.Info(tc.ctx, &pb.InfoRequest{})
+			if g, w := status.Code(err), tc.wantCode; g != w {
+				t.Errorf("Info status code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+
+	authCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+token))
+	if err := conn.Invoke(authCtx, "/test.PeerCredProbe/ProbeAuthType", &pb.InfoRequest{}, &pb.InfoResponse{}); err != nil {
+		t.Fatalf("ProbeAuthType failed: %v", err)
+	}
+	if g, w := <-authTypeCh, "unix_peercred"; g != w {
+		t.Errorf("peer AuthType mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+}
+
+func TestReadAuthToken(t *testing.T) {
+	t.Parallel()
+
+	validToken := strings.Repeat("a1b2c3d4", 8)
+	minLengthToken := strings.Repeat("x", minAuthTokenLength)
+	boundaryPrintableToken := strings.Repeat("!~", minAuthTokenLength/2)
+	belowMinLengthToken := strings.Repeat("x", minAuthTokenLength-1)
+	maxLineLFToken := strings.Repeat("z", maxAuthTokenLineBytes-1)
+	maxLineCRLFToken := strings.Repeat("z", maxAuthTokenLineBytes-2)
+
+	tests := []struct {
+		name          string
+		reader        io.Reader
+		wantToken     string
+		wantErrSubstr string
+	}{
+		{name: "valid lf", reader: strings.NewReader(validToken + "\n"), wantToken: validToken},
+		{name: "valid crlf", reader: strings.NewReader(validToken + "\r\n"), wantToken: validToken},
+		{name: "valid chunked one byte reader", reader: iotest.OneByteReader(strings.NewReader(validToken + "\n")), wantToken: validToken},
+		{name: "exact min length", reader: strings.NewReader(minLengthToken + "\n"), wantToken: minLengthToken},
+		{name: "boundary visible ascii 0x21 and 0x7e", reader: strings.NewReader(boundaryPrintableToken + "\n"), wantToken: boundaryPrintableToken},
+		{name: "exact max line length lf", reader: strings.NewReader(maxLineLFToken + "\n"), wantToken: maxLineLFToken},
+		{name: "exact max line length crlf", reader: strings.NewReader(maxLineCRLFToken + "\r\n"), wantToken: maxLineCRLFToken},
+		{name: "multi-line reads first line", reader: strings.NewReader(validToken + "\nsecond-line\n"), wantToken: validToken},
+		{name: "nil reader rejected", reader: nil, wantErrSubstr: "must not be nil"},
+		{name: "eof without newline rejected", reader: strings.NewReader(validToken), wantErrSubstr: "unexpected EOF"},
+		{name: "bare cr without newline rejected", reader: strings.NewReader(validToken + "\r"), wantErrSubstr: "unexpected EOF"},
+		{name: "empty", reader: strings.NewReader("\n"), wantErrSubstr: "at least 32 characters"},
+		{name: "empty eof", reader: strings.NewReader(""), wantErrSubstr: "unexpected EOF"},
+		{name: "one below min length", reader: strings.NewReader(belowMinLengthToken + "\n"), wantErrSubstr: "at least 32 characters"},
+		{name: "one below min length crlf", reader: strings.NewReader(belowMinLengthToken + "\r\n"), wantErrSubstr: "at least 32 characters"},
+		{name: "double cr before lf rejected", reader: strings.NewReader(validToken + "\r\r\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "bare cr mid token rejected", reader: strings.NewReader(validToken[:16] + "\r" + validToken[16:] + "\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "leading space rejected", reader: strings.NewReader(" " + validToken + "\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "leading tab rejected", reader: strings.NewReader("\t" + validToken + "\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains space", reader: strings.NewReader(validToken + " extra\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains tab", reader: strings.NewReader(validToken + "\textra\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains nul control char", reader: strings.NewReader(validToken + "\x00extra\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains unit separator 0x1f", reader: strings.NewReader(validToken + "\x1fextra\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains del 0x7f", reader: strings.NewReader(validToken + "\x7fextra\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains 0x80 byte", reader: strings.NewReader(validToken + "\x80extra\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "contains non-ascii", reader: strings.NewReader(validToken + "é\n"), wantErrSubstr: "visible non-whitespace ASCII"},
+		{name: "exact max line length without newline", reader: strings.NewReader(strings.Repeat("a", maxAuthTokenLineBytes)), wantErrSubstr: "unexpected EOF"},
+		{name: "one over max line length lf", reader: strings.NewReader(strings.Repeat("z", maxAuthTokenLineBytes) + "\n"), wantErrSubstr: "exceeds maximum length"},
+		{name: "one over max line length crlf", reader: strings.NewReader(strings.Repeat("z", maxAuthTokenLineBytes-1) + "\r\n"), wantErrSubstr: "exceeds maximum length"},
+		{name: "exceeds max length without newline", reader: strings.NewReader(strings.Repeat("a", maxAuthTokenLineBytes+10)), wantErrSubstr: "exceeds maximum length"},
+		{name: "exceeds max length", reader: strings.NewReader(strings.Repeat("a", maxAuthTokenLineBytes+10) + "\n"), wantErrSubstr: "exceeds maximum length"},
+		{name: "reader error", reader: iotest.ErrReader(errors.New("read failed")), wantErrSubstr: "read failed"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			token, err := readAuthToken(tc.reader)
+			if tc.wantErrSubstr != "" {
+				if err == nil {
+					t.Fatalf("readAuthToken unexpectedly succeeded")
+				}
+				if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Errorf("readAuthToken error mismatch\nGot:  %v\nWant substring: %q", err, tc.wantErrSubstr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("readAuthToken returned unexpected error: %v", err)
+			}
+			if g, w := token, tc.wantToken; g != w {
+				t.Errorf("token mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func startAuthenticatedTestServer(t *testing.T, authToken string) (pb.SpannerLibClient, func()) {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	grpcServer, err := createServerWithOptions(serverOptions{authToken: authToken})
+	if err != nil {
+		_ = lis.Close()
+		t.Fatalf("createServerWithOptions failed: %v", err)
+	}
+	go func() { _ = grpcServer.Serve(lis) }()
+
+	conn, err := grpc.NewClient(
+		lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		grpcServer.Stop()
+		t.Fatalf("grpc.NewClient failed: %v", err)
+	}
+	cleanup := func() {
+		_ = conn.Close()
+		grpcServer.Stop()
+	}
+	return pb.NewSpannerLibClient(conn), cleanup
+}
+
+func TestCreateServerWithOptions_BearerAuthUnary(t *testing.T) {
+	t.Parallel()
+
+	const expectedToken = "0123456789abcdef0123456789abcdef"
+	client, cleanup := startAuthenticatedTestServer(t, expectedToken)
+	defer cleanup()
+
+	tests := []struct {
+		name     string
+		md       metadata.MD
+		wantCode codes.Code
+	}{
+		{name: "missing metadata", md: nil, wantCode: codes.Unauthenticated},
+		{name: "empty auth header", md: metadata.Pairs("authorization", ""), wantCode: codes.Unauthenticated},
+		{name: "bare token without scheme", md: metadata.Pairs("authorization", expectedToken), wantCode: codes.Unauthenticated},
+		{name: "bearer prefix without token", md: metadata.Pairs("authorization", "Bearer "), wantCode: codes.Unauthenticated},
+		{name: "double space after bearer", md: metadata.Pairs("authorization", "Bearer  "+expectedToken), wantCode: codes.Unauthenticated},
+		{name: "leading space before bearer", md: metadata.Pairs("authorization", " Bearer "+expectedToken), wantCode: codes.Unauthenticated},
+		{name: "lowercase bearer scheme", md: metadata.Pairs("authorization", "bearer "+expectedToken), wantCode: codes.Unauthenticated},
+		{name: "wrong scheme", md: metadata.Pairs("authorization", "Basic "+expectedToken), wantCode: codes.Unauthenticated},
+		{name: "truncated token", md: metadata.Pairs("authorization", "Bearer "+expectedToken[:len(expectedToken)-1]), wantCode: codes.Unauthenticated},
+		{name: "extended token", md: metadata.Pairs("authorization", "Bearer "+expectedToken+"x"), wantCode: codes.Unauthenticated},
+		{name: "single char mutated token", md: metadata.Pairs("authorization", "Bearer 1"+expectedToken[1:]), wantCode: codes.Unauthenticated},
+		{name: "trailing space in token", md: metadata.Pairs("authorization", "Bearer "+expectedToken+" "), wantCode: codes.Unauthenticated},
+		{name: "multiple auth headers", md: metadata.Pairs("authorization", "Bearer "+expectedToken, "authorization", "Bearer "+expectedToken), wantCode: codes.Unauthenticated},
+		{name: "multiple distinct auth headers", md: metadata.Pairs("authorization", "Bearer "+expectedToken, "authorization", "Bearer wrong-token"), wantCode: codes.Unauthenticated},
+		{name: "valid bearer token", md: metadata.Pairs("authorization", "Bearer "+expectedToken), wantCode: codes.OK},
+		{name: "valid bearer token uppercase key", md: metadata.Pairs("Authorization", "Bearer "+expectedToken), wantCode: codes.OK},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.md != nil {
+				ctx = metadata.NewOutgoingContext(ctx, tc.md)
+			}
+			_, err := client.Info(ctx, &pb.InfoRequest{})
+			if g, w := status.Code(err), tc.wantCode; g != w {
+				t.Errorf("Info status code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestCreateServerWithOptions_BearerAuthBlocksPrivilegedRPCs(t *testing.T) {
+	t.Parallel()
+
+	const expectedToken = "0123456789abcdef0123456789abcdef"
+	client, cleanup := startAuthenticatedTestServer(t, expectedToken)
+	defer cleanup()
+
+	unauthCtx := context.Background()
+	wrongCtx := metadata.NewOutgoingContext(unauthCtx, metadata.Pairs("authorization", "Bearer wrong-token-0123456789abcdef"))
+
+	for _, tc := range []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "CreatePool",
+			call: func(ctx context.Context) error {
+				_, err := client.CreatePool(ctx, &pb.CreatePoolRequest{ConnectionString: "projects/p/instances/i/databases/d"})
+				return err
+			},
+		},
+		{
+			name: "CreateConnection",
+			call: func(ctx context.Context) error {
+				_, err := client.CreateConnection(ctx, &pb.CreateConnectionRequest{Pool: &pb.Pool{Id: 1}})
+				return err
+			},
+		},
+		{
+			name: "Execute",
+			call: func(ctx context.Context) error {
+				_, err := client.Execute(ctx, &pb.ExecuteRequest{
+					Connection:        &pb.Connection{Pool: &pb.Pool{Id: 1}, Id: 2},
+					ExecuteSqlRequest: &sppb.ExecuteSqlRequest{Sql: "SELECT 1"},
+				})
+				return err
+			},
+		},
+		{
+			name: "WriteMutations",
+			call: func(ctx context.Context) error {
+				_, err := client.WriteMutations(ctx, &pb.WriteMutationsRequest{
+					Connection: &pb.Connection{Pool: &pb.Pool{Id: 1}, Id: 2},
+					Mutations:  &sppb.BatchWriteRequest_MutationGroup{},
+				})
+				return err
+			},
+		},
+		{
+			name: "ExecuteStreaming",
+			call: func(ctx context.Context) error {
+				stream, err := client.ExecuteStreaming(ctx, &pb.ExecuteRequest{
+					Connection:        &pb.Connection{Pool: &pb.Pool{Id: 1}, Id: 2},
+					ExecuteSqlRequest: &sppb.ExecuteSqlRequest{Sql: "SELECT 1"},
+				})
+				if err != nil {
+					return err
+				}
+				_, err = stream.Recv()
+				return err
+			},
+		},
+		{
+			name: "ContinueStreaming",
+			call: func(ctx context.Context) error {
+				stream, err := client.ContinueStreaming(ctx, &pb.ContinueStreamingRequest{
+					Rows: &pb.Rows{Connection: &pb.Connection{Pool: &pb.Pool{Id: 1}, Id: 2}, Id: 3},
+				})
+				if err != nil {
+					return err
+				}
+				_, err = stream.Recv()
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if g, w := status.Code(tc.call(unauthCtx)), codes.Unauthenticated; g != w {
+				t.Errorf("%s without metadata status mismatch\nGot:  %v\nWant: %v", tc.name, g, w)
+			}
+			if g, w := status.Code(tc.call(wrongCtx)), codes.Unauthenticated; g != w {
+				t.Errorf("%s with wrong token status mismatch\nGot:  %v\nWant: %v", tc.name, g, w)
+			}
+		})
+	}
+}
+
+func TestCreateServerWithOptions_BearerAuthStream(t *testing.T) {
+	t.Parallel()
+
+	const expectedToken = "0123456789abcdef0123456789abcdef"
+	client, cleanup := startAuthenticatedTestServer(t, expectedToken)
+	defer cleanup()
+
+	tests := []struct {
+		name     string
+		md       metadata.MD
+		wantCode codes.Code
+	}{
+		{name: "missing metadata", md: nil, wantCode: codes.Unauthenticated},
+		{name: "wrong scheme", md: metadata.Pairs("authorization", "Basic "+expectedToken), wantCode: codes.Unauthenticated},
+		{name: "wrong token", md: metadata.Pairs("authorization", "Bearer wrong-token-0123456789abcdef"), wantCode: codes.Unauthenticated},
+		{name: "valid bearer token", md: metadata.Pairs("authorization", "Bearer "+expectedToken), wantCode: codes.OK},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.md != nil {
+				ctx = metadata.NewOutgoingContext(ctx, tc.md)
+			}
+			stream, err := client.ConnectionStream(ctx)
+			if err != nil {
+				if g, w := status.Code(err), tc.wantCode; g != w {
+					t.Fatalf("ConnectionStream open status code mismatch\nGot:  %v\nWant: %v", g, w)
+				}
+				return
+			}
+			// Send an empty request: if authenticated, the handler returns codes.Unimplemented;
+			// if unauthenticated, the stream interceptor rejects with codes.Unauthenticated.
+			_ = stream.Send(&pb.ConnectionStreamRequest{})
+			_ = stream.CloseSend()
+			_, recvErr := stream.Recv()
+			wantCode := tc.wantCode
+			if wantCode == codes.OK {
+				wantCode = codes.Unimplemented
+			}
+			if g, w := status.Code(recvErr), wantCode; g != w {
+				t.Errorf("ConnectionStream status code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
 }

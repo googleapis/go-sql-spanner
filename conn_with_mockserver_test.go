@@ -17,8 +17,10 @@ package spannerdriver
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,10 +30,12 @@ import (
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"github.com/googleapis/go-sql-spanner/connectionstate"
 	"github.com/googleapis/go-sql-spanner/testutil"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -2018,9 +2022,9 @@ func getShowStatement(c *sql.Conn) string {
 
 func getDialect(c *sql.Conn) (dialect databasepb.DatabaseDialect) {
 	_ = c.Raw(func(driverConn any) error {
-		sc, _ := driverConn.(SpannerConn)
-		conn := sc.(*conn)
-		dialect = conn.parser.Dialect
+		if sc, ok := driverConn.(SpannerConn); ok {
+			dialect = sc.DatabaseDialect()
+		}
 		return nil
 	})
 	return
@@ -3608,4 +3612,1476 @@ func TestConn_StartBatchDMLWithOptions_InTransaction_AbortedRetry(t *testing.T) 
 	if g, w := finalCommit.RequestOptions.GetTransactionTag(), "retry_batch_tx"; g != w {
 		t.Errorf("final commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
 	}
+}
+
+func TestConn_WriteMutationsWithOptions_OutsideTransaction(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	mutation := spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"})
+	var commitResp *spanner.CommitResponse
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		var writeErr error
+		commitResp, writeErr = c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{
+			TransactionTag: "mut_tx_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_LOW,
+		})
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions failed: %v", err)
+	}
+	if commitResp == nil || commitResp.CommitTs.IsZero() {
+		t.Fatalf("expected non-zero commit timestamp, got: %v", commitResp)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 1; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	commitRequest := commitRequests[0].(*spannerpb.CommitRequest)
+	if g, w := commitRequest.RequestOptions.GetTransactionTag(), "mut_tx_tag"; g != w {
+		t.Errorf("commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequest.RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_LOW; g != w {
+		t.Errorf("commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := len(commitRequest.Mutations), 1; g != w {
+		t.Errorf("mutation count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	// Verify transaction_tag did not leak onto the connection.
+	if _, err := sqlConn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("subsequent ExecContext failed: %v", err)
+	}
+	requests = server.TestSpanner.DrainRequestsFromServer()
+	execRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(execRequests), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetTransactionTag(), ""; g != w {
+		t.Errorf("leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_UNSPECIFIED; g != w {
+		t.Errorf("leaked priority\nGot:  %v\nWant: %v", g, w)
+	}
+	for i, req := range testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{})) {
+		if g, w := req.(*spannerpb.CommitRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_UNSPECIFIED; g != w {
+			t.Errorf("commit %d leaked priority\nGot:  %v\nWant: %v", i, g, w)
+		}
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_InTransaction_AbortedRetry(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	abortedSt, _ := status.New(codes.Aborted, "Aborted").WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Nanosecond)})
+	server.TestSpanner.PutExecutionTime(testutil.MethodCommitTransaction, testutil.SimulatedExecutionTime{
+		Errors: []error{abortedSt.Err()},
+	})
+
+	tx, err := sqlConn.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx failed: %v", err)
+	}
+	mutation := spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"})
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{
+			TransactionTag: "tx_mut_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_MEDIUM,
+		})
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions failed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 2; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	finalCommit := commitRequests[1].(*spannerpb.CommitRequest)
+	if g, w := finalCommit.RequestOptions.GetTransactionTag(), "tx_mut_tag"; g != w {
+		t.Errorf("final commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := finalCommit.RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_MEDIUM; g != w {
+		t.Errorf("final commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := len(finalCommit.Mutations), 1; g != w {
+		t.Errorf("final commit mutation count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_PrecedenceOutsideTransaction(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	mutation := spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"})
+
+	// SET COMMIT_PRIORITY + SET TRANSACTION_TAG are used when RequestOptions fields are unset.
+	if _, err := sqlConn.ExecContext(ctx, "SET COMMIT_PRIORITY = 'HIGH'"); err != nil {
+		t.Fatalf("SET COMMIT_PRIORITY failed: %v", err)
+	}
+	if _, err := sqlConn.ExecContext(ctx, "SET TRANSACTION_TAG = 'set_mut_tag'"); err != nil {
+		t.Fatalf("SET TRANSACTION_TAG failed: %v", err)
+	}
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{})
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions fallback failed: %v", err)
+	}
+
+	// Explicit RequestOptions override SET TRANSACTION_TAG and SET COMMIT_PRIORITY.
+	if _, err := sqlConn.ExecContext(ctx, "SET TRANSACTION_TAG = 'set_overridden'"); err != nil {
+		t.Fatalf("SET TRANSACTION_TAG failed: %v", err)
+	}
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{
+			TransactionTag: "explicit_mut_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_LOW,
+		})
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions override failed: %v", err)
+	}
+
+	// Empty RequestOptions resets explicit override and keeps connection SET COMMIT_PRIORITY without leaking SET TRANSACTION_TAG.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, nil)
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions nil options failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 3; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[0].(*spannerpb.CommitRequest).RequestOptions.GetTransactionTag(), "set_mut_tag"; g != w {
+		t.Errorf("first commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[0].(*spannerpb.CommitRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_HIGH; g != w {
+		t.Errorf("first commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[1].(*spannerpb.CommitRequest).RequestOptions.GetTransactionTag(), "explicit_mut_tag"; g != w {
+		t.Errorf("second commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[1].(*spannerpb.CommitRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_LOW; g != w {
+		t.Errorf("second commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[2].(*spannerpb.CommitRequest).RequestOptions.GetTransactionTag(), ""; g != w {
+		t.Errorf("third commit leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[2].(*spannerpb.CommitRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_HIGH; g != w {
+		t.Errorf("third commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_ReadOnlyTransactionRejected(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	tx, err := sqlConn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTx(ReadOnly) failed: %v", err)
+	}
+	mutation := spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"})
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{
+			TransactionTag: "ro_mut_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_HIGH,
+		})
+		return writeErr
+	}); err == nil {
+		t.Fatal("expected error calling WriteMutationsWithOptions in read-only transaction, got nil")
+	} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+		t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+	_ = server.TestSpanner.DrainRequestsFromServer()
+
+	// Next statement must not inherit ro_mut_tag or priority.
+	if _, err := sqlConn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("subsequent ExecContext failed: %v", err)
+	}
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	execRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(execRequests), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetTransactionTag(), ""; g != w {
+		t.Errorf("leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_UNSPECIFIED; g != w {
+		t.Errorf("leaked priority\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_BeginReadWriteTransaction_FailedDoesNotMutateState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	// Start a read-write transaction with an initial tag and priority.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, beginErr := c.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{
+			TransactionOptions: spanner.TransactionOptions{
+				TransactionTag: "orig_tx_tag",
+				CommitPriority: spannerpb.RequestOptions_PRIORITY_LOW,
+			},
+		}, func() {})
+		return beginErr
+	}); err != nil {
+		t.Fatalf("initial BeginReadWriteTransaction failed: %v", err)
+	}
+
+	// Attempting a nested BeginReadWriteTransaction must fail without overwriting the active transaction's options.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, beginErr := c.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{
+			TransactionOptions: spanner.TransactionOptions{
+				TransactionTag: "overwrite_tx_tag",
+				CommitPriority: spannerpb.RequestOptions_PRIORITY_HIGH,
+			},
+		}, func() {})
+		return beginErr
+	}); err == nil {
+		t.Fatal("expected error on nested BeginReadWriteTransaction, got nil")
+	}
+
+	if _, err := sqlConn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("ExecContext failed: %v", err)
+	}
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, commitErr := c.Commit(ctx)
+		return commitErr
+	}); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 1; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	commitReq := commitRequests[0].(*spannerpb.CommitRequest)
+	if g, w := commitReq.RequestOptions.GetTransactionTag(), "orig_tx_tag"; g != w {
+		t.Errorf("commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitReq.RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_LOW; g != w {
+		t.Errorf("commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_DoesNotClearStatementTag(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	if _, err := sqlConn.ExecContext(ctx, "SET STATEMENT_TAG = 'preserved_stmt_tag'"); err != nil {
+		t.Fatalf("SET STATEMENT_TAG failed: %v", err)
+	}
+	mutation := spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"})
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{
+			TransactionTag: "mut_tx_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_LOW,
+		})
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions failed: %v", err)
+	}
+	if _, err := sqlConn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("ExecContext failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	execRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(execRequests), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetRequestTag(), "preserved_stmt_tag"; g != w {
+		t.Errorf("statement tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetTransactionTag(), ""; g != w {
+		t.Errorf("leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_AlreadyActivatedTransaction(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	if _, err := sqlConn.ExecContext(ctx, "SET TRANSACTION_TAG = 'initial_tx_tag'"); err != nil {
+		t.Fatalf("SET TRANSACTION_TAG failed: %v", err)
+	}
+	tx, err := sqlConn.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx failed: %v", err)
+	}
+	// First statement activates the transaction on Spanner with 'initial_tx_tag'.
+	if _, err := tx.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("ExecContext failed: %v", err)
+	}
+	mutation := spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"})
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{mutation}, &spannerpb.RequestOptions{
+			TransactionTag: "later_mut_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_HIGH,
+		})
+		return writeErr
+	}); err != nil {
+		t.Fatalf("WriteMutationsWithOptions failed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 1; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[0].(*spannerpb.CommitRequest).RequestOptions.GetTransactionTag(), "initial_tx_tag"; g != w {
+		t.Errorf("commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_BufferWriteErrorRestoresState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, beginErr := c.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{
+			TransactionOptions: spanner.TransactionOptions{
+				TransactionTag: "orig_sp_tag",
+				CommitPriority: spannerpb.RequestOptions_PRIORITY_LOW,
+			},
+		}, func() {})
+		return beginErr
+	}); err != nil {
+		t.Fatalf("BeginReadWriteTransaction failed: %v", err)
+	}
+	if _, err := sqlConn.ExecContext(ctx, "SAVEPOINT sp1"); err != nil {
+		t.Fatalf("SAVEPOINT sp1 failed: %v", err)
+	}
+	// Put rwTx into ReplayFailed state so BufferWrite fails while a savepoint recovery is still possible.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		rwTx := c.tx.contextTransaction.(*readWriteTransaction)
+		rwTx.state = readWriteTxStateReplayFailed
+		rwTx.rwTx = nil
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{
+			spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"}),
+		}, &spannerpb.RequestOptions{
+			TransactionTag: "failed_mut_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_HIGH,
+		})
+		return writeErr
+	}); err == nil {
+		t.Fatal("expected BufferWrite error in ReplayFailed state, got nil")
+	}
+	if _, err := sqlConn.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sp1"); err != nil {
+		t.Fatalf("ROLLBACK TO SAVEPOINT sp1 failed: %v", err)
+	}
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, commitErr := c.Commit(ctx)
+		return commitErr
+	}); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 1; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	commitReq := commitRequests[0].(*spannerpb.CommitRequest)
+	if g, w := commitReq.RequestOptions.GetTransactionTag(), "orig_sp_tag"; g != w {
+		t.Errorf("commit transaction tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitReq.RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_LOW; g != w {
+		t.Errorf("commit priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_WriteMutationsWithOptions_PostgresFailedTxStateE(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnectionWithDialect(t, databasepb.DatabaseDialect_POSTGRESQL)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		c.state.SetInErrorTxBehavior(connectionstate.InErrorTxBehaviorEnforceInErrorState)
+		_, beginErr := c.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{}, func() {})
+		return beginErr
+	}); err != nil {
+		t.Fatalf("BeginReadWriteTransaction failed: %v", err)
+	}
+
+	server.TestSpanner.PutStatementResult("UPDATE invalid SET x = 1", &testutil.StatementResult{
+		Type: testutil.StatementResultError,
+		Err:  status.Error(codes.InvalidArgument, "syntax error"),
+	})
+	if _, err := sqlConn.ExecContext(ctx, "UPDATE invalid SET x = 1"); err == nil {
+		t.Fatal("expected error from invalid SQL, got nil")
+	}
+
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{
+			spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"}),
+		}, &spannerpb.RequestOptions{
+			TransactionTag: "pg_err_tag",
+			Priority:       spannerpb.RequestOptions_PRIORITY_HIGH,
+		})
+		return writeErr
+	}); err == nil {
+		t.Fatal("expected error calling WriteMutationsWithOptions in PG error state, got nil")
+	} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+		t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		return c.Rollback(ctx)
+	}); err != nil {
+		t.Fatalf("Rollback failed: %v", err)
+	}
+	_ = server.TestSpanner.DrainRequestsFromServer()
+
+	if _, err := sqlConn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("subsequent ExecContext failed: %v", err)
+	}
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	execRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(execRequests), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetTransactionTag(), ""; g != w {
+		t.Errorf("leaked transaction tag\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := execRequests[0].(*spannerpb.ExecuteSqlRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_UNSPECIFIED; g != w {
+		t.Errorf("leaked priority\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_BeginReadOnlyTransaction_NilAndFailedDoesNotMutateState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, _, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	// Calling BeginReadOnlyTransaction(nil) succeeds and commits cleanly.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		if _, err := c.BeginReadOnlyTransaction(ctx, nil, func() {}); err != nil {
+			return err
+		}
+		_, err := c.Commit(ctx)
+		return err
+	}); err != nil {
+		t.Fatalf("BeginReadOnlyTransaction(nil) failed: %v", err)
+	}
+
+	// Failed nested BeginReadOnlyTransaction must not mutate BeginTransactionOption or staleness.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		if _, err := c.BeginReadWriteTransaction(ctx, nil, func() {}); err != nil {
+			return err
+		}
+		_, roErr := c.BeginReadOnlyTransaction(ctx, &ReadOnlyTransactionOptions{
+			BeginTransactionOption: spanner.ExplicitBeginTransaction,
+		}, func() {})
+		if roErr == nil {
+			return fmt.Errorf("expected error for nested BeginReadOnlyTransaction")
+		}
+		if g, w := propertyBeginTransactionOption.GetValueOrDefault(c.state), spanner.InlinedBeginTransaction; g != w {
+			return fmt.Errorf("begin_transaction_option mutated on failed BeginReadOnlyTransaction\nGot:  %v\nWant: %v", g, w)
+		}
+		return c.Rollback(ctx)
+	}); err != nil {
+		t.Fatalf("nested BeginReadOnlyTransaction check failed: %v", err)
+	}
+}
+
+func TestConn_ExplicitBeginTransaction_WithMutationAndBeginOptions(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+
+	sqlConn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to get connection: %v", err)
+	}
+	defer silentClose(sqlConn)
+
+	if _, err := sqlConn.ExecContext(ctx, "SET BEGIN_TRANSACTION_OPTION = 'ExplicitBeginTransaction'"); err != nil {
+		t.Fatalf("SET BEGIN_TRANSACTION_OPTION failed: %v", err)
+	}
+
+	// Case 1: BeginReadWriteTransaction + Execute + Commit sends tag on BeginTransactionRequest and tag+priority on CommitRequest.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, beginErr := c.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{
+			TransactionOptions: spanner.TransactionOptions{
+				TransactionTag: "explicit_begin_tx",
+				CommitPriority: spannerpb.RequestOptions_PRIORITY_HIGH,
+			},
+		}, func() {})
+		return beginErr
+	}); err != nil {
+		t.Fatalf("BeginReadWriteTransaction failed: %v", err)
+	}
+	if _, err := sqlConn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatalf("ExecContext failed: %v", err)
+	}
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, commitErr := c.Commit(ctx)
+		return commitErr
+	}); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	// Case 2: Unactivated tx + WriteMutationsWithOptions buffers mutation and sends tag on BeginTransactionRequest and CommitRequest.
+	if err := sqlConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		_, beginErr := c.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{}, func() {})
+		if beginErr != nil {
+			return beginErr
+		}
+		if _, writeErr := c.WriteMutationsWithOptions(ctx, []*spanner.Mutation{
+			spanner.Insert("my_table", []string{"id", "value"}, []any{"1", "One"}),
+		}, &spannerpb.RequestOptions{
+			TransactionTag: "explicit_mut_tx",
+			Priority:       spannerpb.RequestOptions_PRIORITY_MEDIUM,
+		}); writeErr != nil {
+			return writeErr
+		}
+		_, commitErr := c.Commit(ctx)
+		return commitErr
+	}); err != nil {
+		t.Fatalf("ExplicitBeginTransaction + WriteMutationsWithOptions failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	beginRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.BeginTransactionRequest{}))
+	if g, w := len(beginRequests), 2; g != w {
+		t.Fatalf("BeginTransactionRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := beginRequests[0].(*spannerpb.BeginTransactionRequest).RequestOptions.GetTransactionTag(), "explicit_begin_tx"; g != w {
+		t.Errorf("first BeginTransactionRequest tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := beginRequests[1].(*spannerpb.BeginTransactionRequest).RequestOptions.GetTransactionTag(), "explicit_mut_tx"; g != w {
+		t.Errorf("second BeginTransactionRequest tag mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 2; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[0].(*spannerpb.CommitRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_HIGH; g != w {
+		t.Errorf("first CommitRequest priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := commitRequests[1].(*spannerpb.CommitRequest).RequestOptions.GetPriority(), spannerpb.RequestOptions_PRIORITY_MEDIUM; g != w {
+		t.Errorf("second CommitRequest priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestConn_BeginTransactions_CloseCallback_MockServer(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		isReadOnly bool
+	}{
+		{
+			name:       "ReadWrite",
+			isReadOnly: false,
+		},
+		{
+			name:       "ReadOnly",
+			isReadOnly: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			db, _, teardown := setupTestDBConnection(t)
+			defer teardown()
+
+			ctx := context.Background()
+			connection, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer silentClose(connection)
+
+			closeCalls := 0
+			var driverTransaction driver.Tx
+			if err := connection.Raw(func(driverConn any) error {
+				rawConn, ok := driverConn.(*conn)
+				if !ok {
+					return fmt.Errorf("not a *conn")
+				}
+				var beginErr error
+				if testCase.isReadOnly {
+					driverTransaction, beginErr = rawConn.BeginReadOnlyTransaction(ctx, &ReadOnlyTransactionOptions{}, func() {
+						closeCalls++
+					})
+				} else {
+					driverTransaction, beginErr = rawConn.BeginReadWriteTransaction(ctx, &ReadWriteTransactionOptions{}, func() {
+						closeCalls++
+					})
+				}
+				return beginErr
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Execute a query to activate the transaction on the mock server, then commit it.
+			if err := connection.Raw(func(driverConn any) error {
+				queryer, ok := driverConn.(driver.QueryerContext)
+				if !ok {
+					return fmt.Errorf("driverConn does not implement QueryerContext")
+				}
+				rows, queryErr := queryer.QueryContext(ctx, testutil.SelectFooFromBar, nil)
+				if queryErr != nil {
+					return queryErr
+				}
+				_ = rows.Close()
+				return driverTransaction.Commit()
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if g, w := closeCalls, 1; g != w {
+				t.Fatalf("close callback count mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+
+			// A subsequent standard BeginTx on the same connection must not re-invoke the callback.
+			nextTransaction, err := connection.BeginTx(ctx, &sql.TxOptions{ReadOnly: testCase.isReadOnly})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := nextTransaction.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if g, w := closeCalls, 1; g != w {
+				t.Errorf("close callback count changed after subsequent BeginTx\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func assertReadOnlySessionMutationsFail(t *testing.T, ctx context.Context, conn *sql.Conn, prop string, wantCode codes.Code) {
+	t.Helper()
+
+	statements := []string{
+		fmt.Sprintf("RESET %s", prop),
+		fmt.Sprintf("RESET %s", strings.ToUpper(prop)),
+		fmt.Sprintf("SET %s = 'foo'", prop),
+		fmt.Sprintf("SET %s = DEFAULT", prop),
+		fmt.Sprintf("SET %s = NULL", prop),
+		fmt.Sprintf("SET %s = 'null'", prop),
+		fmt.Sprintf("SET %s = 'default'", prop),
+		fmt.Sprintf("SET LOCAL %s = DEFAULT", prop),
+		fmt.Sprintf("SET LOCAL %s = NULL", prop),
+		fmt.Sprintf("SET LOCAL %s = 'foo'", prop),
+	}
+	for _, stmt := range statements {
+		if _, err := conn.ExecContext(ctx, stmt); err == nil {
+			t.Errorf("ExecContext: expected error for %q, got nil", stmt)
+		} else if g, w := spanner.ErrCode(err), wantCode; g != w {
+			t.Errorf("ExecContext error code mismatch for %q\nGot:  %v\nWant: %v (err: %v)", stmt, g, w, err)
+		}
+		if rows, err := conn.QueryContext(ctx, stmt); err == nil {
+			_ = rows.Close()
+			t.Errorf("QueryContext: expected error for %q, got nil", stmt)
+		} else if g, w := spanner.ErrCode(err), wantCode; g != w {
+			t.Errorf("QueryContext error code mismatch for %q\nGot:  %v\nWant: %v (err: %v)", stmt, g, w, err)
+		}
+	}
+}
+
+func assertPGReadOnlySessionSyntaxFails(t *testing.T, ctx context.Context, conn *sql.Conn, prop string, wantCode codes.Code) {
+	t.Helper()
+
+	statements := []string{
+		fmt.Sprintf("SET SESSION %s = NULL", prop),
+		fmt.Sprintf("SET SESSION %s = DEFAULT", prop),
+		fmt.Sprintf("SET %s TO NULL", prop),
+		fmt.Sprintf("SET %s TO DEFAULT", prop),
+		fmt.Sprintf("SET SESSION %s TO DEFAULT", prop),
+		fmt.Sprintf("SET LOCAL %s TO NULL", prop),
+		fmt.Sprintf("SET LOCAL %s TO DEFAULT", prop),
+	}
+	for _, stmt := range statements {
+		if _, err := conn.ExecContext(ctx, stmt); err == nil {
+			t.Errorf("expected error for %q, got nil", stmt)
+		} else if g, w := spanner.ErrCode(err), wantCode; g != w {
+			t.Errorf("error code mismatch for %q\nGot:  %v\nWant: %v (err: %v)", stmt, g, w, err)
+		}
+	}
+}
+
+func assertReadOnlyTxMutationsFail(t *testing.T, ctx context.Context, conn *sql.Conn, props []string, wantCode codes.Code) {
+	t.Helper()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx failed: %v", err)
+	}
+	for _, prop := range props {
+		statements := []string{
+			fmt.Sprintf("RESET %s", prop),
+			fmt.Sprintf("SET %s = 'foo'", prop),
+			fmt.Sprintf("SET %s = DEFAULT", prop),
+			fmt.Sprintf("SET %s = NULL", prop),
+			fmt.Sprintf("SET LOCAL %s = DEFAULT", prop),
+			fmt.Sprintf("SET LOCAL %s = NULL", prop),
+			fmt.Sprintf("SET LOCAL %s = 'foo'", prop),
+		}
+		for _, stmt := range statements {
+			if _, err := tx.ExecContext(ctx, stmt); err == nil {
+				t.Errorf("tx.ExecContext: expected error for %q, got nil", stmt)
+			} else if g, w := spanner.ErrCode(err), wantCode; g != w {
+				t.Errorf("tx.ExecContext error code mismatch for %q\nGot:  %v\nWant: %v (err: %v)", stmt, g, w, err)
+			}
+			if rows, err := tx.QueryContext(ctx, stmt); err == nil {
+				_ = rows.Close()
+				t.Errorf("tx.QueryContext: expected error for %q, got nil", stmt)
+			} else if g, w := spanner.ErrCode(err), wantCode; g != w {
+				t.Errorf("tx.QueryContext error code mismatch for %q\nGot:  %v\nWant: %v (err: %v)", stmt, g, w, err)
+			}
+		}
+	}
+	// Commit under default InErrorTxBehaviorAllowCommands to verify no dirty state is committed.
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+}
+
+func TestReadOnlyProperties_ResetAndNullDefaultRejected_GoogleSQL(t *testing.T) {
+	t.Parallel()
+
+	db, server, teardown := setupTestDBConnectionWithParamsAndDialect(t, "ddl_execution_mode=ASYNC", databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	// Populate last_ddl_operation_id via an async DDL statement first (ExecContext clears previous commit_response).
+	opName := "projects/p/instances/i/databases/d/operations/op-ro-test"
+	server.TestDatabaseAdmin.SetResps([]proto.Message{
+		&longrunningpb.Operation{Name: opName, Done: false},
+	})
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE TestTable (Id INT64) PRIMARY KEY (Id)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate commit_timestamp and commit_response via an explicit transaction commit.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	var initialCommitTS time.Time
+	var initialCommitResp string
+	if err := conn.QueryRowContext(ctx, "SHOW VARIABLE commit_timestamp").Scan(&initialCommitTS); err != nil {
+		t.Fatalf("failed to read commit_timestamp: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, "SHOW VARIABLE commit_response").Scan(&initialCommitResp); err != nil {
+		t.Fatalf("failed to read commit_response: %v", err)
+	}
+
+	readOnlyProps := []string{"commit_timestamp", "commit_response", "database_dialect", "last_ddl_operation_id"}
+	for _, prop := range readOnlyProps {
+		assertReadOnlySessionMutationsFail(t, ctx, conn, prop, codes.FailedPrecondition)
+	}
+
+	// Verify values were NOT modified or cleared by any of the rejected session statements.
+	var afterCommitTS time.Time
+	if err := conn.QueryRowContext(ctx, "SHOW VARIABLE commit_timestamp").Scan(&afterCommitTS); err != nil {
+		t.Fatalf("failed to read commit_timestamp after rejected mutations: %v", err)
+	}
+	if !afterCommitTS.Equal(initialCommitTS) {
+		t.Errorf("commit_timestamp changed after rejected mutations\nGot:  %v\nWant: %v", afterCommitTS, initialCommitTS)
+	}
+	verifyConnectionPropertyValue(t, conn, "commit_response", initialCommitResp)
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "GOOGLE_STANDARD_SQL")
+	verifyConnectionPropertyValue(t, conn, "last_ddl_operation_id", opName)
+
+	// Also verify inside an explicit transaction and with quoted identifiers.
+	assertReadOnlyTxMutationsFail(t, ctx, conn, readOnlyProps, codes.FailedPrecondition)
+	for _, stmt := range []string{"RESET `database_dialect`", "SET `database_dialect` = NULL"} {
+		if _, err := conn.ExecContext(ctx, stmt); err == nil {
+			t.Errorf("expected error for %q, got nil", stmt)
+		} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+			t.Errorf("error code mismatch for %q\nGot:  %v\nWant: %v", stmt, g, w)
+		}
+	}
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "GOOGLE_STANDARD_SQL")
+	verifyConnectionPropertyValue(t, conn, "last_ddl_operation_id", opName)
+}
+
+func TestReadOnlyProperties_ResetAndNullDefaultRejected_PostgreSQL(t *testing.T) {
+	t.Parallel()
+
+	db, server, teardown := setupTestDBConnectionWithParamsAndDialect(t, "ddl_execution_mode=ASYNC", databasepb.DatabaseDialect_POSTGRESQL)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	// Set isolation_level to a non-default value so we can verify transaction_isolation cannot be reset/nulled via alias.
+	if _, err := conn.ExecContext(ctx, "SET isolation_level = 'repeatable_read'"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate last_ddl_operation_id via an async DDL statement first (ExecContext clears previous commit_response).
+	opName := "projects/p/instances/i/databases/d/operations/op-pg-ro-test"
+	server.TestDatabaseAdmin.SetResps([]proto.Message{
+		&longrunningpb.Operation{Name: opName, Done: false},
+	})
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE test_table (id bigint primary key)"); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	var initialCommitTS time.Time
+	var initialCommitResp string
+	if err := conn.QueryRowContext(ctx, "SHOW commit_timestamp").Scan(&initialCommitTS); err != nil {
+		t.Fatalf("failed to read commit_timestamp: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, "SHOW commit_response").Scan(&initialCommitResp); err != nil {
+		t.Fatalf("failed to read commit_response: %v", err)
+	}
+
+	readOnlyProps := []string{
+		"commit_timestamp",
+		"commit_response",
+		"database_dialect",
+		"last_ddl_operation_id",
+		"server_version",
+		"server_version_num",
+	}
+	for _, prop := range readOnlyProps {
+		assertReadOnlySessionMutationsFail(t, ctx, conn, prop, codes.FailedPrecondition)
+		assertPGReadOnlySessionSyntaxFails(t, ctx, conn, prop, codes.FailedPrecondition)
+	}
+	assertReadOnlySessionMutationsFail(t, ctx, conn, "transaction_isolation", codes.InvalidArgument)
+	assertPGReadOnlySessionSyntaxFails(t, ctx, conn, "transaction_isolation", codes.InvalidArgument)
+
+	var afterCommitTS time.Time
+	if err := conn.QueryRowContext(ctx, "SHOW commit_timestamp").Scan(&afterCommitTS); err != nil {
+		t.Fatalf("failed to read commit_timestamp after rejected mutations: %v", err)
+	}
+	if !afterCommitTS.Equal(initialCommitTS) {
+		t.Errorf("commit_timestamp changed after rejected mutations\nGot:  %v\nWant: %v", afterCommitTS, initialCommitTS)
+	}
+	verifyConnectionPropertyValue(t, conn, "commit_response", initialCommitResp)
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "POSTGRESQL")
+	verifyConnectionPropertyValue(t, conn, "last_ddl_operation_id", opName)
+	verifyConnectionPropertyValue(t, conn, "server_version", "14.1")
+	verifyConnectionPropertyValue(t, conn, "server_version_num", "140001")
+	verifyConnectionPropertyValue(t, conn, "transaction_isolation", "repeatable read")
+
+	// Also verify inside an explicit transaction and with double-quoted identifiers.
+	assertReadOnlyTxMutationsFail(t, ctx, conn, readOnlyProps, codes.FailedPrecondition)
+	assertReadOnlyTxMutationsFail(t, ctx, conn, []string{"transaction_isolation"}, codes.InvalidArgument)
+	for _, stmt := range []string{`RESET "database_dialect"`, `SET "database_dialect" = NULL`} {
+		if _, err := conn.ExecContext(ctx, stmt); err == nil {
+			t.Errorf("expected error for %q, got nil", stmt)
+		} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+			t.Errorf("error code mismatch for %q\nGot:  %v\nWant: %v", stmt, g, w)
+		}
+	}
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "POSTGRESQL")
+	verifyConnectionPropertyValue(t, conn, "last_ddl_operation_id", opName)
+	verifyConnectionPropertyValue(t, conn, "server_version", "14.1")
+	verifyConnectionPropertyValue(t, conn, "server_version_num", "140001")
+	verifyConnectionPropertyValue(t, conn, "transaction_isolation", "repeatable read")
+}
+
+func TestReadOnlyProperties_StatementScopedPropertyValuesRejected(t *testing.T) {
+	t.Parallel()
+
+	db, _, teardown := setupTestDBConnection(t)
+	t.Cleanup(teardown)
+	ctx := context.Background()
+
+	tests := []struct {
+		name  string
+		prop  string
+		value string
+	}{
+		{name: "commit_timestamp_null", prop: "commit_timestamp", value: "null"},
+		{name: "commit_timestamp_default", prop: "commit_timestamp", value: "default"},
+		{name: "commit_response_null", prop: "commit_response", value: "null"},
+		{name: "database_dialect_null", prop: "database_dialect", value: "null"},
+		{name: "database_dialect_default", prop: "database_dialect", value: "default"},
+		{name: "last_ddl_operation_id_null", prop: "last_ddl_operation_id", value: "null"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer silentClose(conn)
+
+			// Include a valid statement-scoped property before the read-only one to verify
+			// earlier statement-scoped values are cleaned up on failure.
+			opts := ExecOptions{
+				PropertyValues: []PropertyValue{
+					CreatePropertyValue("statement_tag", "should_be_cleared"),
+					CreatePropertyValue(tc.prop, tc.value),
+				},
+			}
+
+			if rows, err := conn.QueryContext(ctx, testutil.SelectFooFromBar, opts); err == nil {
+				_ = rows.Close()
+				t.Fatalf("QueryContext: expected error for statement-scoped property %s=%s, got nil", tc.prop, tc.value)
+			} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+				t.Errorf("QueryContext error code mismatch\nGot:  %v\nWant: %v (err: %v)", g, w, err)
+			}
+			verifyConnectionPropertyValue(t, conn, "statement_tag", "")
+
+			if _, err := conn.ExecContext(ctx, testutil.UpdateBarSetFoo, opts); err == nil {
+				t.Fatalf("ExecContext: expected error for statement-scoped property %s=%s, got nil", tc.prop, tc.value)
+			} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+				t.Errorf("ExecContext error code mismatch\nGot:  %v\nWant: %v (err: %v)", g, w, err)
+			}
+			verifyConnectionPropertyValue(t, conn, "statement_tag", "")
+		})
+	}
+}
+
+func TestReadOnlyProperties_StatementScopedPropertyValuesRejected_PostgreSQL(t *testing.T) {
+	t.Parallel()
+
+	db, _, teardown := setupTestDBConnectionWithParamsAndDialect(t, "", databasepb.DatabaseDialect_POSTGRESQL)
+	t.Cleanup(teardown)
+	ctx := context.Background()
+
+	tests := []struct {
+		name     string
+		prop     string
+		value    string
+		wantCode codes.Code
+	}{
+		{name: "server_version_null", prop: "server_version", value: "null", wantCode: codes.FailedPrecondition},
+		{name: "server_version_num_default", prop: "server_version_num", value: "default", wantCode: codes.FailedPrecondition},
+		{name: "transaction_isolation_null", prop: "transaction_isolation", value: "null", wantCode: codes.InvalidArgument},
+		{name: "transaction_isolation_default", prop: "transaction_isolation", value: "default", wantCode: codes.InvalidArgument},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := ExecOptions{
+				PropertyValues: []PropertyValue{CreatePropertyValue(tc.prop, tc.value)},
+			}
+			if rows, err := db.QueryContext(ctx, testutil.SelectFooFromBar, opts); err == nil {
+				_ = rows.Close()
+				t.Fatalf("QueryContext: expected error for %s=%s, got nil", tc.prop, tc.value)
+			} else if g, w := spanner.ErrCode(err), tc.wantCode; g != w {
+				t.Errorf("QueryContext error code mismatch\nGot:  %v\nWant: %v (err: %v)", g, w, err)
+			}
+			if _, err := db.ExecContext(ctx, testutil.UpdateBarSetFoo, opts); err == nil {
+				t.Fatalf("ExecContext: expected error for %s=%s, got nil", tc.prop, tc.value)
+			} else if g, w := spanner.ErrCode(err), tc.wantCode; g != w {
+				t.Errorf("ExecContext error code mismatch\nGot:  %v\nWant: %v (err: %v)", g, w, err)
+			}
+		})
+	}
+}
+
+func TestReadOnlyProperties_InConnectionStringRejected(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		dsn       string
+		wantError string
+	}{
+		{
+			name:      "database_dialect_literal",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;database_dialect=POSTGRESQL",
+			wantError: "rpc error: code = FailedPrecondition desc = property database_dialect is read-only",
+		},
+		{
+			name:      "database_dialect_uppercase",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;DATABASE_DIALECT=POSTGRESQL",
+			wantError: "rpc error: code = FailedPrecondition desc = property database_dialect is read-only",
+		},
+		{
+			name:      "database_dialect_postgresql_uri",
+			dsn:       "postgresql://localhost:9010/projects/p/instances/i/databases/d?sslmode=disable&database_dialect=POSTGRESQL",
+			wantError: "rpc error: code = FailedPrecondition desc = property database_dialect is read-only",
+		},
+		{
+			name:      "databasedialect_null",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;databasedialect=null",
+			wantError: "rpc error: code = FailedPrecondition desc = property database_dialect is read-only",
+		},
+		{
+			name:      "commit_timestamp_null",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;commit_timestamp=null",
+			wantError: "rpc error: code = FailedPrecondition desc = property commit_timestamp is read-only",
+		},
+		{
+			name:      "committimestamp_default",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;committimestamp=default",
+			wantError: "rpc error: code = FailedPrecondition desc = property commit_timestamp is read-only",
+		},
+		{
+			name:      "commit_response_null",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;commit_response=null",
+			wantError: "rpc error: code = FailedPrecondition desc = property commit_response is read-only",
+		},
+		{
+			name:      "last_ddl_operation_id_literal",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;last_ddl_operation_id=op-123",
+			wantError: "rpc error: code = FailedPrecondition desc = property last_ddl_operation_id is read-only",
+		},
+		{
+			name:      "lastddloperationid_null",
+			dsn:       "localhost:9010/projects/p/instances/i/databases/d?useplaintext=true;lastddloperationid=null",
+			wantError: "rpc error: code = FailedPrecondition desc = property last_ddl_operation_id is read-only",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			openedDB, err := sql.Open("spanner", tc.dsn)
+			if err == nil {
+				_ = openedDB.Close()
+				t.Fatalf("expected error for %s, got nil", tc.dsn)
+			}
+			if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+				t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := err.Error(), tc.wantError; g != w {
+				t.Errorf("error message mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestReadOnlyProperties_CreateConnectorParamsRejected(t *testing.T) {
+	t.Parallel()
+
+	_, err := CreateConnector(ConnectorConfig{
+		Host:     "localhost:9010",
+		Project:  "p",
+		Instance: "i",
+		Database: "d",
+		Params: map[string]string{
+			"useplaintext":     "true",
+			"database_dialect": "POSTGRESQL",
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected error from CreateConnector for read-only property in Params, got nil")
+	}
+	if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+		t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := err.Error(), "rpc error: code = FailedPrecondition desc = property database_dialect is read-only"; g != w {
+		t.Errorf("error message mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestReadOnlyProperties_PreparedAndMultiStatementRejected(t *testing.T) {
+	t.Parallel()
+
+	db, _, teardown := setupTestDBConnectionWithParamsAndDialect(t, "", databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	// Prepared statement for RESET / SET = NULL must fail on both ExecContext and QueryContext.
+	for _, query := range []string{"RESET database_dialect", "SET database_dialect = NULL"} {
+		func() {
+			stmt, err := conn.PrepareContext(ctx, query)
+			if err != nil {
+				t.Fatalf("PrepareContext(%q) failed: %v", query, err)
+			}
+			defer func() { _ = stmt.Close() }()
+
+			if _, err := stmt.ExecContext(ctx); err == nil {
+				t.Errorf("prepared ExecContext(%q): expected error, got nil", query)
+			} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+				t.Errorf("prepared ExecContext(%q) error code mismatch\nGot:  %v\nWant: %v", query, g, w)
+			}
+			if rows, err := stmt.QueryContext(ctx); err == nil {
+				_ = rows.Close()
+				t.Errorf("prepared QueryContext(%q): expected error, got nil", query)
+			} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+				t.Errorf("prepared QueryContext(%q) error code mismatch\nGot:  %v\nWant: %v", query, g, w)
+			}
+		}()
+	}
+
+	// Multi-statement SQL strings via QueryContext:
+	// 1. Failing first statement returns the error immediately and short-circuits later statements.
+	if rows, err := conn.QueryContext(ctx, "RESET database_dialect; SET statement_tag = 'after'"); err == nil {
+		_ = rows.Close()
+		t.Errorf("multi-statement QueryContext (first fails): expected error, got nil")
+	} else if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+		t.Errorf("multi-statement QueryContext (first fails) error code mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	verifyConnectionPropertyValue(t, conn, "statement_tag", "")
+
+	// 2. Failing second statement surfaces the error when advancing result sets.
+	rows, err := conn.QueryContext(ctx, "SET statement_tag = 'before'; SET database_dialect = NULL")
+	if err != nil {
+		t.Fatalf("multi-statement QueryContext (second fails) unexpected initial error: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.NextResultSet() {
+		t.Errorf("expected NextResultSet to return false on failed second statement")
+	}
+	if g, w := spanner.ErrCode(rows.Err()), codes.FailedPrecondition; g != w {
+		t.Errorf("multi-statement QueryContext (second fails) error code mismatch\nGot:  %v\nWant: %v (err: %v)", g, w, rows.Err())
+	}
+
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "GOOGLE_STANDARD_SQL")
+}
+
+func TestReadOnlyProperties_ResetSessionPreservesStartupAndClearsRuntime(t *testing.T) {
+	t.Parallel()
+
+	db, server, teardown := setupTestDBConnectionWithParamsAndDialect(t, "ddl_execution_mode=ASYNC", databasepb.DatabaseDialect_POSTGRESQL)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	opName := "projects/p/instances/i/databases/d/operations/op-reset-session"
+	server.TestDatabaseAdmin.SetResps([]proto.Message{
+		&longrunningpb.Operation{Name: opName, Done: false},
+	})
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE test_table (id bigint primary key)"); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.Raw(func(driverConn any) error {
+		resetter, ok := driverConn.(driver.SessionResetter)
+		if !ok {
+			return fmt.Errorf("expected driver.SessionResetter, got %T", driverConn)
+		}
+		if err := resetter.ResetSession(ctx); err != nil {
+			return err
+		}
+		sc, ok := driverConn.(SpannerConn)
+		if !ok {
+			return fmt.Errorf("expected SpannerConn, got %T", driverConn)
+		}
+		if _, err := sc.CommitTimestamp(); err == nil {
+			t.Errorf("expected CommitTimestamp to return error after ResetSession, got nil")
+		}
+		if _, err := sc.CommitResponse(); err == nil {
+			t.Errorf("expected CommitResponse to return error after ResetSession, got nil")
+		}
+		if g, w := sc.LastDDLOperationID(), ""; g != w {
+			t.Errorf("LastDDLOperationID after ResetSession mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var resetCommitTS sql.NullTime
+	if err := conn.QueryRowContext(ctx, "SHOW commit_timestamp").Scan(&resetCommitTS); err != nil {
+		t.Fatalf("failed to read commit_timestamp after ResetSession: %v", err)
+	}
+	if g, w := resetCommitTS.Valid, false; g != w {
+		t.Errorf("commit_timestamp valid after ResetSession mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "POSTGRESQL")
+	verifyConnectionPropertyValue(t, conn, "server_version", "14.1")
+	verifyConnectionPropertyValue(t, conn, "server_version_num", "140001")
+	verifyConnectionPropertyValue(t, conn, "last_ddl_operation_id", "")
+	verifyConnectionPropertyValue(t, conn, "commit_response", "")
+}
+
+func TestReadOnlyProperties_PGInErrorTxBehavior_ResetAndNullTransitionToFailed(t *testing.T) {
+	t.Parallel()
+
+	db, _, teardown := setupTestDBConnectionWithParamsAndDialect(t, "", databasepb.DatabaseDialect_POSTGRESQL)
+	t.Cleanup(teardown)
+	ctx := context.Background()
+
+	statements := []struct {
+		name     string
+		sql      string
+		wantCode codes.Code
+	}{
+		{name: "RESET_database_dialect", sql: "RESET database_dialect", wantCode: codes.FailedPrecondition},
+		{name: "SET_database_dialect_NULL", sql: "SET database_dialect = NULL", wantCode: codes.FailedPrecondition},
+		{name: "SET_commit_timestamp_DEFAULT", sql: "SET commit_timestamp = DEFAULT", wantCode: codes.FailedPrecondition},
+		{name: "RESET_transaction_isolation", sql: "RESET transaction_isolation", wantCode: codes.InvalidArgument},
+	}
+
+	for _, tc := range statements {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer silentClose(conn)
+			setPGInErrorTxBehavior(t, conn, connectionstate.InErrorTxBehaviorEnforceInErrorState)
+
+			tx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, tc.sql); err == nil {
+				t.Fatalf("expected error for %q, got nil", tc.sql)
+			} else if g, w := spanner.ErrCode(err), tc.wantCode; g != w {
+				t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if g, w := getPGTransactionState(t, conn), connectionstate.TransactionStateFailed; g != w {
+				t.Fatalf("tx state mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			rows, err := tx.QueryContext(ctx, testutil.SelectFooFromBar)
+			if err == nil {
+				_ = rows.Close()
+			}
+			if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+				t.Errorf("subsequent query error code mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if g, w := getPGTransactionState(t, conn), connectionstate.TransactionStateIdle; g != w {
+				t.Fatalf("tx state after rollback mismatch\nGot:  %v\nWant: %v", g, w)
+			}
+		})
+	}
+}
+
+func TestStartupProperties_ResetAndNullDefaultRejected(t *testing.T) {
+	t.Parallel()
+
+	db, _, teardown := setupTestDBConnectionWithParams(t, "database_role=my_role")
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	assertReadOnlySessionMutationsFail(t, ctx, conn, "database_role", codes.FailedPrecondition)
+	assertReadOnlyTxMutationsFail(t, ctx, conn, []string{"database_role"}, codes.FailedPrecondition)
+	verifyConnectionPropertyValue(t, conn, "database_role", "my_role")
+
+	for _, value := range []string{"null", "default"} {
+		rows, err := conn.QueryContext(ctx, testutil.SelectFooFromBar, ExecOptions{
+			PropertyValues: []PropertyValue{CreatePropertyValue("database_role", value)},
+		})
+		if err == nil {
+			_ = rows.Close()
+		}
+		if g, w := spanner.ErrCode(err), codes.FailedPrecondition; g != w {
+			t.Errorf("statement-scoped database_role=%s error code mismatch\nGot:  %v\nWant: %v", value, g, w)
+		}
+	}
+	verifyConnectionPropertyValue(t, conn, "database_role", "my_role")
+}
+
+func TestReadOnlyProperties_ExtensionWithSameNameIsolated(t *testing.T) {
+	t.Parallel()
+
+	db, _, teardown := setupTestDBConnectionWithParamsAndDialect(t, "", databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	if _, err := conn.ExecContext(ctx, "SET custom.database_dialect = 'custom_val'"); err != nil {
+		t.Fatalf("SET custom.database_dialect failed: %v", err)
+	}
+	verifyConnectionPropertyValue(t, conn, "custom.database_dialect", "custom_val")
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "GOOGLE_STANDARD_SQL")
+
+	if _, err := conn.ExecContext(ctx, "SET custom.database_dialect = NULL"); err != nil {
+		t.Fatalf("SET custom.database_dialect = NULL failed: %v", err)
+	}
+	verifyConnectionPropertyValue(t, conn, "custom.database_dialect", "")
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "GOOGLE_STANDARD_SQL")
+
+	if _, err := conn.ExecContext(ctx, "RESET custom.database_dialect"); err != nil {
+		t.Fatalf("RESET custom.database_dialect failed: %v", err)
+	}
+	verifyShowFails[string](t, conn, "custom.database_dialect")
+	verifyConnectionPropertyValue(t, conn, "database_dialect", "GOOGLE_STANDARD_SQL")
 }
