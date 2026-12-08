@@ -28,6 +28,7 @@ import (
 	"github.com/googleapis/go-sql-spanner/parser"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -56,12 +57,95 @@ type stmt struct {
 	execOptions     *ExecOptions
 }
 
+func cloneExecOptions(opts *ExecOptions) *ExecOptions {
+	if opts == nil {
+		return nil
+	}
+	cloned := *opts
+	if len(opts.PropertyValues) > 0 {
+		cloned.PropertyValues = append([]PropertyValue(nil), opts.PropertyValues...)
+	} else {
+		cloned.PropertyValues = nil
+	}
+	if opts.QueryOptions.Options != nil {
+		cloned.QueryOptions.Options = proto.CloneOf(opts.QueryOptions.Options)
+	}
+	if opts.QueryOptions.DirectedReadOptions != nil {
+		cloned.QueryOptions.DirectedReadOptions = proto.CloneOf(opts.QueryOptions.DirectedReadOptions)
+	}
+	return &cloned
+}
+
+func extractExecOptionsValue(v any) (*ExecOptions, bool) {
+	switch opts := v.(type) {
+	case ExecOptions:
+		return &opts, true
+	case *ExecOptions:
+		return opts, true
+	default:
+		return nil, false
+	}
+}
+
+// extractExecOptions separates any ExecOptions or *ExecOptions arguments from the
+// SQL parameter list without mutating args. If multiple ExecOptions arguments are
+// provided, the last one takes precedence.
+func extractExecOptions(args []driver.NamedValue) ([]driver.NamedValue, *ExecOptions) {
+	firstIdx := -1
+	var execOptions *ExecOptions
+	for i, arg := range args {
+		if opts, ok := extractExecOptionsValue(arg.Value); ok {
+			if firstIdx < 0 {
+				firstIdx = i
+			}
+			execOptions = opts
+		}
+	}
+	if firstIdx < 0 {
+		return args, nil
+	}
+
+	filtered := make([]driver.NamedValue, firstIdx, len(args)-1)
+	copy(filtered, args[:firstIdx])
+	for _, arg := range args[firstIdx+1:] {
+		if _, ok := extractExecOptionsValue(arg.Value); ok {
+			continue
+		}
+		arg.Ordinal = len(filtered) + 1
+		filtered = append(filtered, arg)
+	}
+	return filtered, execOptions
+}
+
+func (s *stmt) effectiveExecOptions(tempExecOptions *ExecOptions) *ExecOptions {
+	if tempExecOptions == nil {
+		return cloneExecOptions(s.execOptions)
+	}
+	if s.execOptions == nil {
+		return cloneExecOptions(tempExecOptions)
+	}
+	effectiveOptions := cloneExecOptions(s.execOptions)
+	effectiveOptions.merge(tempExecOptions)
+	return effectiveOptions
+}
+
 func (s *stmt) Close() error {
 	return nil
 }
 
 func (s *stmt) NumInput() int {
-	return s.numArgs
+	// Returning -1 disables database/sql's upfront argument-count check before
+	// ExecContext/QueryContext. This is intentional: callers may pass ExecOptions
+	// or *ExecOptions alongside SQL parameters. Stripping ExecOptions via
+	// driver.ErrRemoveArgument in CheckNamedValue would require stashing it on
+	// stmt between CheckNamedValue and ExecContext/QueryContext, which leaks
+	// across calls if database/sql aborts before invoking ExecContext/QueryContext
+	// (e.g., on too few arguments or invalid sql.Named names). Instead,
+	// ExecContext and QueryContext strip ExecOptions from args and enforce the
+	// exact s.numArgs count themselves. Because *sql.Stmt does not expose NumInput
+	// and database/sql explicitly supports -1, returning -1 preserves full
+	// argument-count checking for database/sql callers without sticky state.
+	return -1
 }
 
 func (s *stmt) Exec(_ []driver.Value) (driver.Result, error) {
@@ -69,7 +153,17 @@ func (s *stmt) Exec(_ []driver.Value) (driver.Result, error) {
 }
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	res, err := s.conn.execParsed(ctx, s.query, s.parsedStatement, s.statementInfo, s.execOptions, args)
+	args, tempExecOptions := extractExecOptions(args)
+	if s.numArgs >= 0 && len(args) != s.numArgs {
+		return nil, fmt.Errorf("sql: expected %d arguments, got %d", s.numArgs, len(args))
+	}
+	execOptions := s.effectiveExecOptions(tempExecOptions)
+	cleanup, err := s.conn.applyStatementScopedValues(execOptions)
+	if err != nil {
+		return nil, s.conn.handleTxError(err)
+	}
+	defer cleanup()
+	res, err := s.conn.execParsed(ctx, s.query, s.parsedStatement, s.statementInfo, execOptions, args)
 	return res, checkAndEnrichError(s.conn.isPostgreSQL(), err)
 }
 
@@ -78,7 +172,17 @@ func (s *stmt) Query(_ []driver.Value) (driver.Rows, error) {
 }
 
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	rows, err := s.conn.queryParsed(ctx, s.query, s.parsedStatement, s.statementInfo, s.execOptions, args)
+	args, tempExecOptions := extractExecOptions(args)
+	if s.numArgs >= 0 && len(args) != s.numArgs {
+		return nil, fmt.Errorf("sql: expected %d arguments, got %d", s.numArgs, len(args))
+	}
+	execOptions := s.effectiveExecOptions(tempExecOptions)
+	cleanup, err := s.conn.applyStatementScopedValues(execOptions)
+	if err != nil {
+		return nil, s.conn.handleTxError(err)
+	}
+	defer cleanup()
+	rows, err := s.conn.queryParsed(ctx, s.query, s.parsedStatement, s.statementInfo, execOptions, args)
 	return rows, checkAndEnrichError(s.conn.isPostgreSQL(), err)
 }
 
@@ -86,14 +190,11 @@ func (s *stmt) CheckNamedValue(value *driver.NamedValue) error {
 	if value == nil {
 		return nil
 	}
-
-	if execOptions, ok := value.Value.(ExecOptions); ok {
-		s.execOptions = &execOptions
-		return driver.ErrRemoveArgument
+	if _, ok := value.Value.(ExecOptions); ok {
+		return nil
 	}
-	if execOptions, ok := value.Value.(*ExecOptions); ok {
-		s.execOptions = execOptions
-		return driver.ErrRemoveArgument
+	if _, ok := value.Value.(*ExecOptions); ok {
+		return nil
 	}
 	return s.conn.CheckNamedValue(value)
 }

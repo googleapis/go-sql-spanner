@@ -291,7 +291,7 @@ type conn struct {
 }
 
 func (c *conn) isPostgreSQL() bool {
-	return c.parser != nil && c.parser.Dialect == adminpb.DatabaseDialect_POSTGRESQL
+	return c != nil && c.DatabaseDialect() == adminpb.DatabaseDialect_POSTGRESQL
 }
 
 func (c *conn) UnderlyingClient() (*spanner.Client, error) {
@@ -353,7 +353,14 @@ func (c *conn) showConnectionVariable(identifier parser.Identifier) (any, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	return c.state.GetValue(extension, name)
+	prop, err := c.state.FindProperty(extension, name)
+	if err != nil {
+		return nil, false, err
+	}
+	if prop.IsSensitive() {
+		return nil, false, status.Errorf(codes.PermissionDenied, "cannot show sensitive connection property %q", prop.Key())
+	}
+	return prop.GetValue(c.state)
 }
 
 func (c *conn) setConnectionVariable(identifier parser.Identifier, value string, local bool, transaction bool, statementScoped bool) error {
@@ -487,10 +494,30 @@ func (c *conn) SetIsolationLevel(level sql.IsolationLevel) error {
 }
 
 func (c *conn) DatabaseDialect() adminpb.DatabaseDialect {
+	if c == nil {
+		return adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED
+	}
+	if c.state != nil {
+		if d := propertyDatabaseDialect.GetValueOrDefault(c.state); d != adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
+			return d
+		}
+	}
 	if c.parser == nil {
 		return adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED
 	}
 	return c.parser.Dialect
+}
+
+// createDatabaseDialect returns the dialect to use for CREATE DATABASE statements,
+// preferring the user-configured `dialect` property and falling back to DatabaseDialect().
+func (c *conn) createDatabaseDialect() adminpb.DatabaseDialect {
+	if c == nil {
+		return adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED
+	}
+	if d := propertyDialect.GetValueOrDefault(c.state); d != adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
+		return d
+	}
+	return c.DatabaseDialect()
 }
 
 func (c *conn) TransactionState() connectionstate.TransactionState {
@@ -778,13 +805,9 @@ func (c *conn) execDDL(ctx context.Context, statements ...spanner.Statement) (dr
 			ddlStatements[i] = s.SQL
 		}
 		if c.parser.IsCreateDatabaseStatement(ddlStatements[0]) {
-			dialect := c.parser.Dialect
-			if d := propertyDialect.GetValueOrDefault(c.state); d != adminpb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED {
-				dialect = d
-			}
 			op, err := c.adminClient.CreateDatabase(ctx, &adminpb.CreateDatabaseRequest{
 				CreateStatement: ddlStatements[0],
-				DatabaseDialect: dialect,
+				DatabaseDialect: c.createDatabaseDialect(),
 				Parent:          c.instance,
 				ExtraStatements: ddlStatements[1:],
 			})
@@ -875,21 +898,71 @@ func sum(affected []int64) int64 {
 	return sum
 }
 
-// WriteMutations is not part of the public API of the database/sql driver.
+// WriteMutationsWithOptions is not part of the public API of the database/sql driver.
 // It is exported for internal reasons, and may receive breaking changes without prior notice.
 //
-// WriteMutations writes mutations using this connection. The mutations are either buffered in the current transaction,
-// or written directly to Spanner using a new read/write transaction if the connection does not have a transaction.
+// WriteMutationsWithOptions writes mutations using this connection with the given request options.
+// The mutations are either buffered in the current transaction, or written directly to Spanner using
+// a new read/write transaction if the connection does not have a transaction.
+// When called inside a transaction before any statement has activated it on Spanner, non-empty
+// TransactionTag and Priority apply to the transaction; once activated, transaction options are fixed.
 //
 // The function returns an error if the connection currently has a read-only transaction.
 //
 // The returned CommitResponse is nil if the connection currently has a transaction, as the mutations will only be
 // applied to Spanner when the transaction commits.
-func (c *conn) WriteMutations(ctx context.Context, ms []*spanner.Mutation) (*spanner.CommitResponse, error) {
+func (c *conn) WriteMutationsWithOptions(ctx context.Context, ms []*spanner.Mutation, requestOptions *spannerpb.RequestOptions) (*spanner.CommitResponse, error) {
 	if c.inTransaction() {
-		return nil, checkAndEnrichError(c.isPostgreSQL(), c.BufferWrite(ms))
+		if err := c.checkInErrorTxState(nil); err != nil {
+			return nil, err
+		}
+		var prevTag string
+		var restoreTag bool
+		var prevPriority spannerpb.RequestOptions_Priority
+		var restorePriority bool
+		if requestOptions != nil && !propertyTransactionReadOnly.GetValueOrDefault(c.state) {
+			if requestOptions.TransactionTag != "" {
+				prevTag = propertyTransactionTag.GetValueOrDefault(c.state)
+				restoreTag = true
+				_ = propertyTransactionTag.SetLocalValue(c.state, requestOptions.TransactionTag)
+			}
+			if requestOptions.Priority != spannerpb.RequestOptions_PRIORITY_UNSPECIFIED {
+				prevPriority = propertyCommitPriority.GetValueOrDefault(c.state)
+				restorePriority = true
+				_ = propertyCommitPriority.SetLocalValue(c.state, requestOptions.Priority)
+			}
+		}
+		if err := c.BufferWrite(ms); err != nil {
+			if restoreTag {
+				_ = propertyTransactionTag.SetLocalValue(c.state, prevTag)
+			}
+			if restorePriority {
+				_ = propertyCommitPriority.SetLocalValue(c.state, prevPriority)
+			}
+			return nil, checkAndEnrichError(c.isPostgreSQL(), err)
+		}
+		return nil, nil
 	}
-	ts, err := c.Apply(ctx, ms)
+	// Reset transaction_tag after reading options without clearing statement_tag, which Apply does not consume.
+	defer func() {
+		_ = propertyTransactionTag.ResetValue(c.state, connectionstate.ContextUser)
+	}()
+	var applyOpts []spanner.ApplyOption
+	transactionTag := propertyTransactionTag.GetValueOrDefault(c.state)
+	if requestOptions != nil && requestOptions.TransactionTag != "" {
+		transactionTag = requestOptions.TransactionTag
+	}
+	if transactionTag != "" {
+		applyOpts = append(applyOpts, spanner.TransactionTag(transactionTag))
+	}
+	priority := propertyCommitPriority.GetValueOrDefault(c.state)
+	if requestOptions != nil && requestOptions.Priority != spannerpb.RequestOptions_PRIORITY_UNSPECIFIED {
+		priority = requestOptions.Priority
+	}
+	if priority != spannerpb.RequestOptions_PRIORITY_UNSPECIFIED {
+		applyOpts = append(applyOpts, spanner.Priority(priority))
+	}
+	ts, err := c.Apply(ctx, ms, applyOpts...)
 	if err != nil {
 		return nil, checkAndEnrichError(c.isPostgreSQL(), err)
 	}
@@ -1282,7 +1355,7 @@ func (c *conn) queryContext(ctx context.Context, query string, statementInfo *pa
 			return nil, err
 		}
 	}
-	res := createRows(c.isPostgreSQL(), c.state, iter, cancel, execOptions, c.handleTxError)
+	res := createRows(c.state, iter, cancel, execOptions, c.handleTxError)
 	if execOptions.DirectExecuteQuery {
 		if err := c.directExecuteQuery(ctx, cancelCause, res, execOptions); err != nil {
 			return nil, err
