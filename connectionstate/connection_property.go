@@ -303,6 +303,19 @@ func (p *TypedConnectionProperty[T]) GetValueOrDefault(state *ConnectionState) T
 	return p.defaultValue
 }
 
+// GetSessionValueOrDefault returns the value of the property for the session in the given
+// ConnectionState. It ignores values that only apply to the current statement or the current
+// transaction. It returns the default of the property if no value is found.
+func (p *TypedConnectionProperty[T]) GetSessionValueOrDefault(state *ConnectionState) T {
+	if state == nil {
+		return p.defaultValue
+	}
+	if typedValue, ok := state.sessionValue(p.key).(*connectionPropertyValue[T]); ok {
+		return typedValue.value
+	}
+	return p.defaultValue
+}
+
 // GetConnectionPropertyValue returns a reference to the ConnectionPropertyValue in the given ConnectionState.
 // The function returns nil if the property does not exist.
 // The function returns the default value if the property exists, but there is no value for the property in the given

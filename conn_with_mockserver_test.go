@@ -2210,6 +2210,50 @@ func TestDatabaseDefaultTransactionIsolation(t *testing.T) {
 	}
 }
 
+func TestDefaultTransactionIsolationReportsConfiguredIsolationLevel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, server, teardown := setupTestDBConnectionWithParamsAndDialect(t, "isolationLevel=serializable", databasepb.DatabaseDialect_POSTGRESQL)
+	defer teardown()
+	// The database options are read when the first connection is opened.
+	server.SetupSelectDialectAndIsolationResult(databasepb.DatabaseDialect_POSTGRESQL, "repeatable read")
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentClose(conn)
+
+	// The isolation level in the connection string overrides the database default.
+	verifyConnectionPropertyValue(t, conn, "transaction_isolation", "serializable")
+	verifyConnectionPropertyValue(t, conn, "default_transaction_isolation", "serializable")
+	verifyConnectionPropertyValue(t, conn, "isolation_level", "serializable")
+	if _, err := conn.ExecContext(ctx, "begin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "commit"); err != nil {
+		t.Fatal(err)
+	}
+	assertBeginIsolation(t, server, spannerpb.TransactionOptions_SERIALIZABLE)
+
+	// An isolation level for one transaction does not change default_transaction_isolation.
+	if _, err := conn.ExecContext(ctx, "begin isolation level repeatable read"); err != nil {
+		t.Fatal(err)
+	}
+	verifyConnectionPropertyValue(t, conn, "transaction_isolation", "repeatable read")
+	verifyConnectionPropertyValue(t, conn, "default_transaction_isolation", "serializable")
+	if _, err := conn.ExecContext(ctx, testutil.UpdateBarSetFoo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "commit"); err != nil {
+		t.Fatal(err)
+	}
+	assertBeginIsolation(t, server, spannerpb.TransactionOptions_REPEATABLE_READ)
+	verifyConnectionPropertyValue(t, conn, "transaction_isolation", "serializable")
+}
+
 // assertBeginIsolation verifies that the server received exactly one ExecuteSqlRequest since the
 // last time the requests were drained, and that this request started a transaction with the given
 // isolation level.

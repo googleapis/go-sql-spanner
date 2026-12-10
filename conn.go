@@ -363,11 +363,12 @@ func (c *conn) showConnectionVariable(identifier parser.Identifier) (any, bool, 
 	}
 	if prop.Key() == "default_transaction_isolation" {
 		// This property only exists for PostgreSQL. If no value has been set, then the
-		// SHOW statement reports the default isolation level of the database.
+		// SHOW statement reports the default isolation level of the session, which again
+		// falls back to the default isolation level of the database.
 		if value, hasValue, err := prop.GetValue(c.state); err != nil || hasValue {
 			return value, hasValue, err
 		}
-		return sql.LevelDefault, false, nil
+		return propertyIsolationLevel.GetSessionValueOrDefault(c.state), false, nil
 	}
 	return prop.GetValue(c.state)
 }

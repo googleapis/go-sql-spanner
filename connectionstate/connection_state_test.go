@@ -289,6 +289,44 @@ func TestSetStatementValue(t *testing.T) {
 	}
 }
 
+func TestGetSessionValueOrDefault(t *testing.T) {
+	prop := CreateConnectionProperty("my_property", "Test property", "initial-value", false, nil, ContextUser, noop)
+	properties := map[string]ConnectionProperty{prop.key: prop}
+	if g, w := prop.GetSessionValueOrDefault(nil), "initial-value"; g != w {
+		t.Fatalf("value mismatch for nil state\n Got: %v\nWant: %v", g, w)
+	}
+	for _, tp := range []Type{TypeTransactional, TypeNonTransactional} {
+		state, _ := NewConnectionState(tp, properties, map[string]ConnectionPropertyValue{})
+		if g, w := prop.GetSessionValueOrDefault(state), "initial-value"; g != w {
+			t.Fatalf("initial value mismatch\n Got: %v\nWant: %v", g, w)
+		}
+		if err := prop.SetValue(state, "session-value", ContextUser); err != nil {
+			t.Fatal(err)
+		}
+		_ = state.Begin()
+		// Values for the current transaction or statement do not change the session value.
+		if err := prop.SetLocalValue(state, "local-value"); err != nil {
+			t.Fatal(err)
+		}
+		if err := prop.SetStatementScopedValue(state, "statement-value"); err != nil {
+			t.Fatal(err)
+		}
+		if g, w := prop.GetValueOrDefault(state), "statement-value"; g != w {
+			t.Fatalf("value mismatch\n Got: %v\nWant: %v", g, w)
+		}
+		if g, w := prop.GetSessionValueOrDefault(state), "session-value"; g != w {
+			t.Fatalf("session value mismatch\n Got: %v\nWant: %v", g, w)
+		}
+		// A session value that is set during a transaction is visible in that transaction.
+		if err := prop.SetValue(state, "new-session-value", ContextUser); err != nil {
+			t.Fatal(err)
+		}
+		if g, w := prop.GetSessionValueOrDefault(state), "new-session-value"; g != w {
+			t.Fatalf("session value mismatch\n Got: %v\nWant: %v", g, w)
+		}
+	}
+}
+
 func TestSetLocalValueOutsideTransaction(t *testing.T) {
 	prop := CreateConnectionProperty("my_property", "Test property", "initial-value", false, nil, ContextUser, noop)
 	properties := map[string]ConnectionProperty{
