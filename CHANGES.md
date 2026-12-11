@@ -1,5 +1,42 @@
 # Changelog
 
+## [1.29.0](https://github.com/googleapis/go-sql-spanner/compare/v1.28.0...v1.29.0) (2026-12-11)
+
+
+### Features
+
+* Migrate last DDL operation ID to connection state ([#948](https://github.com/googleapis/go-sql-spanner/issues/948)) ([982126d](https://github.com/googleapis/go-sql-spanner/commit/982126d2af0b47c307a03d3f7670646945b9c227))
+* Resolve database default_transaction_isolation at startup ([#953](https://github.com/googleapis/go-sql-spanner/issues/953)) ([a90a393](https://github.com/googleapis/go-sql-spanner/commit/a90a3933453f101ff62f5f7d9c1144fdf9f99fc8))
+* Support savepoint SQL statement execution and in-error recovery ([#939](https://github.com/googleapis/go-sql-spanner/issues/939)) ([29ee290](https://github.com/googleapis/go-sql-spanner/commit/29ee2903fc99af5949fa4028319f61823e508fe0))
+
+
+### Bug Fixes
+
+* Avoid dropping buffered rows in partitioned queries ([#965](https://github.com/googleapis/go-sql-spanner/issues/965)) ([55d275e](https://github.com/googleapis/go-sql-spanner/commit/55d275e63c1271018dcc65027f45ba17bb1b1af2))
+* Prevent disclosure and SQL mutation of sensitive connection properties ([#959](https://github.com/googleapis/go-sql-spanner/issues/959)) ([522ed02](https://github.com/googleapis/go-sql-spanner/commit/522ed02f6a862ced0b9faa6eb92c4b531595ed32))
+* Propagate context errors and clean up transactions during retries ([#966](https://github.com/googleapis/go-sql-spanner/issues/966)) ([b3f7415](https://github.com/googleapis/go-sql-spanner/commit/b3f7415d14f4c41962c3b501a63b61685a9c1c9c))
+* Reject RESET and SET DEFAULT/NULL for read-only connection properties ([#981](https://github.com/googleapis/go-sql-spanner/issues/981)) ([b613918](https://github.com/googleapis/go-sql-spanner/commit/b6139181c1b09e1360912a19a3588bd70ab1307d))
+* Tell NULL, false and shifted array values apart in retry checksums ([#986](https://github.com/googleapis/go-sql-spanner/issues/986)) ([884f962](https://github.com/googleapis/go-sql-spanner/commit/884f962444a4d8a78358cc400212515df56b929f))
+* Update all dependencies ([#931](https://github.com/googleapis/go-sql-spanner/issues/931)) ([07ec3e0](https://github.com/googleapis/go-sql-spanner/commit/07ec3e027729823a2c61fbbe401ac2368d6b4d60))
+* Update all dependencies ([#942](https://github.com/googleapis/go-sql-spanner/issues/942)) ([f9bfef5](https://github.com/googleapis/go-sql-spanner/commit/f9bfef50c162ebd2f02275a44590f73cf1871c02))
+* Update all dependencies ([#944](https://github.com/googleapis/go-sql-spanner/issues/944)) ([fdd78c3](https://github.com/googleapis/go-sql-spanner/commit/fdd78c39330c75a681ac306735294da84c484737))
+* Update all dependencies ([#964](https://github.com/googleapis/go-sql-spanner/issues/964)) ([a9e3106](https://github.com/googleapis/go-sql-spanner/commit/a9e3106773c37a23261380baff8894a492adefbb))
+* Update all dependencies ([#967](https://github.com/googleapis/go-sql-spanner/issues/967)) ([b321b21](https://github.com/googleapis/go-sql-spanner/commit/b321b219af20738ce67bb48859123b2b2b0e6f5e))
+* Update all dependencies ([#975](https://github.com/googleapis/go-sql-spanner/issues/975)) ([8afcfa6](https://github.com/googleapis/go-sql-spanner/commit/8afcfa6e62529acee9ba7c6d5ab783af52f227dc))
+* Update all dependencies ([#982](https://github.com/googleapis/go-sql-spanner/issues/982)) ([55b963a](https://github.com/googleapis/go-sql-spanner/commit/55b963a659b491d5944d2a65f1b0f1632418f388))
+* Update all dependencies ([#985](https://github.com/googleapis/go-sql-spanner/issues/985)) ([fd1ec5b](https://github.com/googleapis/go-sql-spanner/commit/fd1ec5b980354253ca364380c84bc71e60034668))
+* Update all dependencies ([#989](https://github.com/googleapis/go-sql-spanner/issues/989)) ([df5063f](https://github.com/googleapis/go-sql-spanner/commit/df5063f72676d4d156152532bdf8db190f4bf2b5))
+* Update all dependencies ([#991](https://github.com/googleapis/go-sql-spanner/issues/991)) ([6432a92](https://github.com/googleapis/go-sql-spanner/commit/6432a92887264dde3e94f880e5a05aa27c0c30f5))
+* Update dependency com.google.errorprone:error_prone_annotations to v2.52.0 ([#940](https://github.com/googleapis/go-sql-spanner/issues/940)) ([bb19d9a](https://github.com/googleapis/go-sql-spanner/commit/bb19d9ae6e9ca2dcb08c98e8dbe729a0c726af6e))
+* Update dependency com.google.errorprone:error_prone_annotations to v2.53.0 ([#968](https://github.com/googleapis/go-sql-spanner/issues/968)) ([1303ed0](https://github.com/googleapis/go-sql-spanner/commit/1303ed05a2bfb5c0089b9a7a8ef0c4a0f6a59614))
+* Update dependency io.grpc:grpc-bom to v1.86.0 ([#976](https://github.com/googleapis/go-sql-spanner/issues/976)) ([214452b](https://github.com/googleapis/go-sql-spanner/commit/214452b119254f54924e3c9c6ff3d3247fa9aaf1))
+* Update dependency io.netty:netty-transport-native-epoll to v4.2.20.final ([#937](https://github.com/googleapis/go-sql-spanner/issues/937)) ([12db54e](https://github.com/googleapis/go-sql-spanner/commit/12db54e3ace381bdecca715fb653040a40115721))
+* Update dependency io.netty:netty-transport-native-epoll to v4.2.21.final ([#963](https://github.com/googleapis/go-sql-spanner/issues/963)) ([745ece4](https://github.com/googleapis/go-sql-spanner/commit/745ece4d7255e11da6d1a63e892a9de2db24d9ed))
+* Update module cloud.google.com/go/longrunning to v1.5.0 ([#941](https://github.com/googleapis/go-sql-spanner/issues/941)) ([de4711d](https://github.com/googleapis/go-sql-spanner/commit/de4711d3c16c4e9c9fad433e6ea6a2db6201da4e))
+* Update module cloud.google.com/go/spanner to v1.96.2 ([#972](https://github.com/googleapis/go-sql-spanner/issues/972)) ([a789cdf](https://github.com/googleapis/go-sql-spanner/commit/a789cdf727e4702b9d6a17c057f11a37f6a9abe0))
+* Update module github.com/testcontainers/testcontainers-go to v0.45.0 ([#945](https://github.com/googleapis/go-sql-spanner/issues/945)) ([46d095f](https://github.com/googleapis/go-sql-spanner/commit/46d095faf0b84015f423dc759b1ef0bd1c26b137))
+* Validate credential types in connection properties ([#955](https://github.com/googleapis/go-sql-spanner/issues/955)) ([359d1f8](https://github.com/googleapis/go-sql-spanner/commit/359d1f8012161e0eefd75849a0db5671f3f07b56))
+
 ## [1.28.0](https://github.com/googleapis/go-sql-spanner/compare/v1.27.0...v1.28.0) (2026-10-28)
 
 
