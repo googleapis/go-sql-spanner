@@ -342,6 +342,12 @@ func (cs *ConnectionState) findExistingPropertyValue(key string) ConnectionPrope
 	if val, ok := cs.localProperties[key]; ok {
 		return val
 	}
+	return cs.sessionValue(key)
+}
+
+// sessionValue returns the value of the property for the session. It skips the values that
+// only apply to the current statement or the current transaction.
+func (cs *ConnectionState) sessionValue(key string) ConnectionPropertyValue {
 	if val, ok := cs.transactionProperties[key]; ok {
 		return val
 	}

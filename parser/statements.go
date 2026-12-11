@@ -362,7 +362,7 @@ func parseTransactionIsolationLevel(sp *simpleParser, identifiers []Identifier, 
 	} else if sp.eatKeywords([]string{"REPEATABLE", "READ"}) {
 		value = Literal{Value: "repeatable_read"}
 	} else {
-		return nil, nil, status.Errorf(codes.InvalidArgument, "syntax error: expected SERIALIZABLE OR REPETABLE READ")
+		return nil, nil, status.Errorf(codes.InvalidArgument, "syntax error: expected SERIALIZABLE OR REPEATABLE READ")
 	}
 
 	identifiers = append(identifiers, Identifier{Parts: []string{"isolation_level"}})
