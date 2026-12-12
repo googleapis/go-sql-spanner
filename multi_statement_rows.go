@@ -187,9 +187,9 @@ func queryDmlBatch(ctx context.Context, conn *conn, index int, result *multiStat
 	if err := conn.StartBatchDML(); err != nil {
 		return 0, registerError(index, result, conn.handleTxError(err))
 	}
-	execOpts := conn.tempExecOptions
-	if execOpts == nil {
-		execOpts = &ExecOptions{}
+	execOpts := &ExecOptions{
+		ReturnResultSetMetadata: propertyReturnResultSetMetadata.GetValueOrDefault(conn.state),
+		ReturnResultSetStats:    propertyReturnResultSetStats.GetValueOrDefault(conn.state),
 	}
 	for i := startIndex; i < endIndex; i++ {
 		if res, err := conn.execSingle(ctx, statements[i], args); err != nil {

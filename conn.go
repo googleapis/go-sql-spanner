@@ -285,10 +285,6 @@ type conn struct {
 	state *connectionstate.ConnectionState
 	// batch is the currently active DDL or DML batch on this connection.
 	batch *batch
-
-	// tempExecOptions can be set by passing it in as an argument to ExecContext or QueryContext
-	// and are applied only to that statement.
-	tempExecOptions *ExecOptions
 }
 
 func (c *conn) isPostgreSQL() bool {
@@ -717,11 +713,13 @@ func (c *conn) startBatchDML(automatic bool) (driver.Result, error) {
 	return c.startBatchDMLWithOptions(automatic, nil)
 }
 
-func (c *conn) withBatchExecOptions(options *ExecOptions, fn func()) {
-	prev := c.tempExecOptions
-	c.tempExecOptions = options
-	defer func() { c.tempExecOptions = prev }()
-	fn()
+func (c *conn) withBatchExecOptions(options *ExecOptions, fn func() error) error {
+	restore := c.state.PushStatementScopedValues(false)
+	defer restore()
+	if err := c.applyExecOptionsToState(options); err != nil {
+		return err
+	}
+	return fn()
 }
 
 func (c *conn) startBatchDMLWithOptions(automatic bool, tempOptions *ExecOptions) (driver.Result, error) {
@@ -739,27 +737,23 @@ func (c *conn) startBatchDMLWithOptions(automatic bool, tempOptions *ExecOptions
 		return nil, spanner.ToSpannerError(status.Errorf(codes.FailedPrecondition, "This connection already has an active batch."))
 	}
 
-	runStart := func() (driver.Result, error) {
-		execOptions, err := c.options( /* reset = */ true)
-		if err != nil {
+	if tempOptions != nil {
+		restore := c.state.PushStatementScopedValues(false)
+		defer restore()
+		if err := c.applyExecOptionsToState(tempOptions); err != nil {
 			return nil, err
 		}
-		if c.inTransaction() {
-			return c.tx.StartBatchDML(execOptions, automatic)
-		}
-		c.logger.Debug("starting dml batch outside transaction")
-		c.batch = &batch{tp: parser.BatchTypeDml, options: execOptions}
-		return driver.ResultNoRows, nil
 	}
-	if tempOptions != nil {
-		var res driver.Result
-		var err error
-		c.withBatchExecOptions(tempOptions, func() {
-			res, err = runStart()
-		})
-		return res, err
+	execOptions, err := c.options( /* reset = */ true)
+	if err != nil {
+		return nil, err
 	}
-	return runStart()
+	if c.inTransaction() {
+		return c.tx.StartBatchDML(execOptions, automatic)
+	}
+	c.logger.Debug("starting dml batch outside transaction")
+	c.batch = &batch{tp: parser.BatchTypeDml, options: execOptions}
+	return driver.ResultNoRows, nil
 }
 
 func (c *conn) runBatch(ctx context.Context) (driver.Result, error) {
@@ -1051,7 +1045,6 @@ func (c *conn) ResetSession(_ context.Context) error {
 	c.resetForRetry = false
 
 	_ = c.state.Reset(connectionstate.ContextUser)
-	c.tempExecOptions = nil
 	return nil
 }
 
@@ -1068,13 +1061,11 @@ func (c *conn) CheckNamedValue(value *driver.NamedValue) error {
 		return nil
 	}
 
-	if execOptions, ok := value.Value.(ExecOptions); ok {
-		c.tempExecOptions = &execOptions
-		return driver.ErrRemoveArgument
+	if _, ok := value.Value.(ExecOptions); ok {
+		return nil
 	}
-	if execOptions, ok := value.Value.(*ExecOptions); ok {
-		c.tempExecOptions = execOptions
-		return driver.ErrRemoveArgument
+	if _, ok := value.Value.(*ExecOptions); ok {
+		return nil
 	}
 
 	if checkIsValidType(value.Value) {
@@ -1221,12 +1212,15 @@ func (c *conn) applyStatementScopedValues(execOptions *ExecOptions) (cleanup fun
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	// Remove the ExecOptions once all statements in the SQL string have been executed.
-	defer func() { c.tempExecOptions = nil }()
+	args, execOpts := extractExecOptions(args)
+	if err := c.applyExecOptionsToState(execOpts); err != nil {
+		return nil, c.handleTxError(err)
+	}
+	defer c.state.ClearStatementScopedValues()
 
 	ok, statements, _ := c.parser.Split(query)
-	if c.tempExecOptions != nil && c.tempExecOptions.QueryMetadata != nil {
-		c.tempExecOptions.QueryMetadata.IsMulti = ok
+	if meta := propertyQueryMetadata.GetValueOrDefault(c.state); meta != nil {
+		meta.IsMulti = ok
 	}
 	var rows driver.Rows
 	var err error
@@ -1438,7 +1432,12 @@ func (c *conn) directExecuteQuery(ctx context.Context, cancelQuery context.Cance
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	// TODO: Implement support for multi-statement SQL strings.
-	defer func() { c.tempExecOptions = nil }()
+	args, execOpts := extractExecOptions(args)
+	if err := c.applyExecOptionsToState(execOpts); err != nil {
+		return nil, c.handleTxError(err)
+	}
+	defer c.state.ClearStatementScopedValues()
+
 	res, err := c.execSingle(ctx, query, args)
 	return res, checkAndEnrichError(c.isPostgreSQL(), err)
 }
@@ -1556,42 +1555,46 @@ func (c *conn) options(resetTags bool) (*ExecOptions, error) {
 			_ = propertyStatementTag.ResetValue(c.state, connectionstate.ContextUser)
 		}()
 	}
-	// TODO: Refactor this to only use connection state as the (temporary) storage, and remove the tempExecOptions field
-	if c.tempExecOptions != nil {
-		cleanup, err := c.applyStatementScopedValues(c.tempExecOptions)
-		if err != nil {
-			return nil, err
-		}
-		defer cleanup()
+
+	partitionedQueryOpts := PartitionedQueryOptions{
+		PartitionQuery: propertyPartitionQuery.GetValueOrDefault(c.state),
+		PartitionOptions: spanner.PartitionOptions{
+			PartitionBytes: propertyPartitionBytes.GetValueOrDefault(c.state),
+		},
+		ExecutePartition: propertyExecutePartition.GetValueOrDefault(c.state),
+	}
+	if c.state.HasStatementScopedValue(propertyAutoPartitionMode) {
+		partitionedQueryOpts.AutoPartitionQuery = propertyAutoPartitionMode.GetValueOrDefault(c.state)
+	}
+	if c.state.HasStatementScopedValue(propertyMaxPartitionedParallelism) {
+		partitionedQueryOpts.MaxParallelism = propertyMaxPartitionedParallelism.GetValueOrDefault(c.state)
+	}
+	if c.state.HasStatementScopedValue(propertyMaxPartitions) {
+		partitionedQueryOpts.PartitionOptions.MaxPartitions = int64(propertyMaxPartitions.GetValueOrDefault(c.state))
 	}
 
-	// TODO: Refactor this to work 'the other way around'. That is:
-	//       The ExecOptions that are given for a statement should update the connection state.
-	//       The statement execution should read the state from the connection state.
-	effectiveOptions := &ExecOptions{
-		AutocommitDMLMode:    c.AutocommitDMLMode(),
-		DecodeToNativeArrays: c.DecodeToNativeArrays(),
-		QueryOptions: spanner.QueryOptions{
-			RequestTag:          c.StatementTag(),
-			Priority:            propertyRpcPriority.GetValueOrDefault(c.state),
-			DirectedReadOptions: c.DirectedReadOptions(),
-		},
-		TransactionOptions: spanner.TransactionOptions{
-			ExcludeTxnFromChangeStreams: c.ExcludeTxnFromChangeStreams(),
-			TransactionTag:              c.TransactionTag(),
-			IsolationLevel:              toProtoIsolationLevelOrDefault(c.IsolationLevel()),
-			ReadLockMode:                c.ReadLockMode(),
-			CommitPriority:              propertyCommitPriority.GetValueOrDefault(c.state),
-			CommitOptions: spanner.CommitOptions{
-				MaxCommitDelay:    c.maxCommitDelayPointer(),
-				ReturnCommitStats: propertyReturnCommitStats.GetValueOrDefault(c.state),
-			},
-		},
-		PartitionedQueryOptions: PartitionedQueryOptions{},
-		TimestampBound:          c.readOnlyStalenessPointer(),
+	txOpts := c.buildTransactionOptions()
+	if !c.state.HasStatementScopedValue(propertyBeginTransactionOption) {
+		// Leave BeginTransactionOption unspecified unless overridden for this statement so
+		// conn.options() does not freeze the session default onto prepared statements (instead
+		// of resolving it later via getTransactionOptions) or populate it on autocommit
+		// ReadWriteTransactionWithOptions calls.
+		txOpts.BeginTransactionOption = spanner.DefaultBeginTransaction
 	}
-	if c.tempExecOptions != nil {
-		effectiveOptions.merge(c.tempExecOptions)
+
+	effectiveOptions := &ExecOptions{
+		DecodeOption:            propertyDecodeOption.GetValueOrDefault(c.state),
+		DecodeToNativeArrays:    propertyDecodeToNativeArrays.GetValueOrDefault(c.state),
+		AutocommitDMLMode:       propertyAutocommitDmlMode.GetValueOrDefault(c.state),
+		ReturnResultSetMetadata: propertyReturnResultSetMetadata.GetValueOrDefault(c.state),
+		ReturnResultSetStats:    propertyReturnResultSetStats.GetValueOrDefault(c.state),
+		DirectExecuteQuery:      propertyDirectExecuteQuery.GetValueOrDefault(c.state),
+		DirectExecuteContext:    propertyDirectExecuteContext.GetValueOrDefault(c.state),
+		QueryMetadata:           propertyQueryMetadata.GetValueOrDefault(c.state),
+		QueryOptions:            c.buildQueryOptions(),
+		TransactionOptions:      txOpts,
+		PartitionedQueryOptions: partitionedQueryOpts,
+		TimestampBound:          c.readOnlyStalenessPointer(),
 	}
 	return effectiveOptions, nil
 }
@@ -1682,7 +1685,7 @@ func (c *conn) getTransactionOptions(execOptions *ExecOptions) ReadWriteTransact
 		}
 	}
 	if txOpts.TransactionOptions.BeginTransactionOption == spanner.DefaultBeginTransaction {
-		txOpts.TransactionOptions.BeginTransactionOption = c.convertDefaultBeginTransactionOption(propertyBeginTransactionOption.GetValueOrDefault(c.state))
+		txOpts.TransactionOptions.BeginTransactionOption = defaultBeginTransactionOption(propertyBeginTransactionOption.GetValueOrDefault(c.state))
 	}
 	return txOpts
 }
@@ -1875,7 +1878,7 @@ func (c *conn) activateTransaction() (contextTransaction, error) {
 			ro = &bo.ReadOnlyTransaction
 		} else {
 			logger = c.logger.With("tx", "ro")
-			beginTxOpt := c.convertDefaultBeginTransactionOption(propertyBeginTransactionOption.GetValueOrDefault(c.state))
+			beginTxOpt := defaultBeginTransactionOption(propertyBeginTransactionOption.GetValueOrDefault(c.state))
 			ro = c.client.ReadOnlyTransaction().WithBeginTransactionOption(beginTxOpt)
 		}
 		return &readOnlyTransaction{
@@ -1888,13 +1891,17 @@ func (c *conn) activateTransaction() (contextTransaction, error) {
 	}
 
 	opts := spanner.TransactionOptions{}
-	opts.BeginTransactionOption = c.convertDefaultBeginTransactionOption(propertyBeginTransactionOption.GetValueOrDefault(c.state))
+	opts.BeginTransactionOption = defaultBeginTransactionOption(propertyBeginTransactionOption.GetValueOrDefault(c.state))
 
 	// Add the current value of transaction_timeout to the context that is registered
 	// on the transaction.
 	ctx, cancel := c.addTransactionTimeout(c.tx.ctx)
 	var cachedOpts spanner.TransactionOptions
 	var computeOptsOnce sync.Once
+	// Unlike transaction-mode properties (such as transaction_read_only), read-write transaction
+	// options (such as transaction_tag, isolation_level, and commit_priority) keep
+	// StatementScopeAllowed so ExecOptions passed on the first statement of a transaction—or saved
+	// when starting a DML batch—are picked up here when the transaction is lazily started.
 	txOptsCallback := func() spanner.TransactionOptions {
 		computeOptsOnce.Do(func() {
 			defer func() {
@@ -1933,7 +1940,7 @@ func (c *conn) activateTransaction() (contextTransaction, error) {
 			cancel()
 		},
 		retryAborts: sync.OnceValue(func() bool {
-			return c.RetryAbortsInternally()
+			return propertyRetryAbortsInternally.GetValueOrDefault(c.state)
 		}),
 	}, nil
 }
@@ -1947,12 +1954,9 @@ func (c *conn) effectiveTransactionOptions(isolationLevelFromTxOpts spannerpb.Tr
 	return res
 }
 
-func (c *conn) convertDefaultBeginTransactionOption(opt spanner.BeginTransactionOption) spanner.BeginTransactionOption {
+func defaultBeginTransactionOption(opt spanner.BeginTransactionOption) spanner.BeginTransactionOption {
 	if opt == spanner.DefaultBeginTransaction {
-		if propertyBeginTransactionOption.GetValueOrDefault(c.state) == spanner.DefaultBeginTransaction {
-			return spanner.InlinedBeginTransaction
-		}
-		return propertyBeginTransactionOption.GetValueOrDefault(c.state)
+		return spanner.InlinedBeginTransaction
 	}
 	return opt
 }
