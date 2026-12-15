@@ -96,15 +96,22 @@ public class Connection(Pool pool, long id) : AbstractLibObject(pool.Spanner, id
     /// read/write transaction.
     /// </summary>
     /// <param name="mutations">The mutations to write to Spanner</param>
+    /// <param name="requestOptions">
+    /// Optional request options for writing the mutations. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used, and non-empty values override connection-level settings.
+    /// Inside a transaction, these options only take effect if the transaction has not yet started on Spanner
+    /// (before any statement is executed in the transaction).
+    /// </param>
     /// <returns>
     /// The CommitResponse that is returned by Spanner, or null if the mutations were only buffered in the current
     /// transaction.
     /// </returns>
-    public virtual CommitResponse? WriteMutations(BatchWriteRequest.Types.MutationGroup mutations)
+    public virtual CommitResponse? WriteMutations(BatchWriteRequest.Types.MutationGroup mutations,
+        RequestOptions? requestOptions = null)
     {
-        return Spanner.WriteMutations(this, mutations);
+        return Spanner.WriteMutations(this, mutations, requestOptions);
     }
-    
+
     /// <summary>
     /// Writes the given list of mutations to Spanner. If the connection has an active read/write transaction, then the
     /// mutations will be buffered in the current transaction and sent to Spanner when the transaction is committed.
@@ -112,15 +119,21 @@ public class Connection(Pool pool, long id) : AbstractLibObject(pool.Spanner, id
     /// read/write transaction.
     /// </summary>
     /// <param name="mutations">The mutations to write to Spanner</param>
+    /// <param name="requestOptions">
+    /// Optional request options for writing the mutations. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used, and non-empty values override connection-level settings.
+    /// Inside a transaction, these options only take effect if the transaction has not yet started on Spanner
+    /// (before any statement is executed in the transaction).
+    /// </param>
     /// <param name="cancellationToken">The cancellation token</param>
     /// <returns>
     /// The CommitResponse that is returned by Spanner, or null if the mutations were only buffered in the current
     /// transaction.
     /// </returns>
     public virtual Task<CommitResponse?> WriteMutationsAsync(BatchWriteRequest.Types.MutationGroup mutations,
-        CancellationToken cancellationToken = default)
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default)
     {
-        return Spanner.WriteMutationsAsync(this, mutations, cancellationToken);
+        return Spanner.WriteMutationsAsync(this, mutations, requestOptions, cancellationToken);
     }
     
     /// <summary>

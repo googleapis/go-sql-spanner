@@ -276,18 +276,21 @@ public sealed class GrpcLibSpanner : ISpannerLib
         }
     }
 
-    public CommitResponse? WriteMutations(Connection connection, BatchWriteRequest.Types.MutationGroup mutations)
+    public CommitResponse? WriteMutations(Connection connection, BatchWriteRequest.Types.MutationGroup mutations,
+        RequestOptions? requestOptions = null)
     {
         var response = TranslateException(() => Client.WriteMutations(new WriteMutationsRequest
         {
             Connection = ToProto(connection),
             Mutations = mutations,
+            RequestOptions = requestOptions,
         }));
         return response.CommitTimestamp == null ? null : response;
     }
-    
+
     public async Task<CommitResponse?> WriteMutationsAsync(Connection connection,
-        BatchWriteRequest.Types.MutationGroup mutations, CancellationToken cancellationToken = default)
+        BatchWriteRequest.Types.MutationGroup mutations, RequestOptions? requestOptions = null,
+        CancellationToken cancellationToken = default)
     {
         try
         {
@@ -295,6 +298,7 @@ public sealed class GrpcLibSpanner : ISpannerLib
             {
                 Connection = ToProto(connection),
                 Mutations = mutations,
+                RequestOptions = requestOptions,
             }, cancellationToken: cancellationToken).ConfigureAwait(false);
             return response.CommitTimestamp == null ? null : response;
         }
