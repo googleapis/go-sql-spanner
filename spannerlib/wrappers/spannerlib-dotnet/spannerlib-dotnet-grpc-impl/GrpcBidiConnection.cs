@@ -91,17 +91,19 @@ internal class GrpcBidiConnection(GrpcLibSpanner spanner, Pool pool, long id) : 
         return connectionStream.ResponseStream.Current;
     }
 
-    public override void BeginTransaction(TransactionOptions transactionOptions)
+    public override void BeginTransaction(TransactionOptions transactionOptions, RequestOptions? requestOptions = null)
     {
-        ExecuteBidi(CreateBeginTransactionRequest(transactionOptions));
+        ExecuteBidi(CreateBeginTransactionRequest(transactionOptions, requestOptions));
     }
 
-    public override Task BeginTransactionAsync(TransactionOptions transactionOptions, CancellationToken cancellationToken = default)
+    public override Task BeginTransactionAsync(TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default)
     {
-        return ExecuteBidiAsync(CreateBeginTransactionRequest(transactionOptions), cancellationToken);
+        return ExecuteBidiAsync(CreateBeginTransactionRequest(transactionOptions, requestOptions), cancellationToken);
     }
 
-    private ConnectionStreamRequest CreateBeginTransactionRequest(TransactionOptions transactionOptions)
+    private ConnectionStreamRequest CreateBeginTransactionRequest(TransactionOptions transactionOptions,
+        RequestOptions? requestOptions)
     {
         return new ConnectionStreamRequest
         {
@@ -109,6 +111,7 @@ internal class GrpcBidiConnection(GrpcLibSpanner spanner, Pool pool, long id) : 
             {
                 Connection = GrpcLibSpanner.ToProto(this),
                 TransactionOptions = transactionOptions,
+                RequestOptions = requestOptions,
             }
         };
     }

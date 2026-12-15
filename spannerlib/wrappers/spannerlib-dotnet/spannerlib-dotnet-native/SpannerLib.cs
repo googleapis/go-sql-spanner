@@ -75,9 +75,9 @@ public static class SpannerLib
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     public static extern Message CloseRows(long poolId, long connectionId, long rowsId);
 
-    [DllImport(SpannerLibName, EntryPoint = "BeginTransaction")]
+    [DllImport(SpannerLibName, EntryPoint = "BeginTransactionWithOptions")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
-    public static extern Message BeginTransaction(long poolId, long connectionId, GoSlice transactionOptions);
+    public static extern Message BeginTransactionWithOptions(long poolId, long connectionId, GoSlice transactionOptions, GoSlice requestOptions);
 
     [DllImport(SpannerLibName, EntryPoint = "Commit")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]

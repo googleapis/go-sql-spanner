@@ -514,16 +514,19 @@ public sealed class GrpcLibSpanner : ISpannerLib
         }
     }
 
-    public void BeginTransaction(Connection connection, TransactionOptions transactionOptions)
+    public void BeginTransaction(Connection connection, TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null)
     {
         TranslateException(() => Client.BeginTransaction(new BeginTransactionRequest
         {
             Connection = ToProto(connection),
             TransactionOptions = transactionOptions,
+            RequestOptions = requestOptions,
         }));
     }
-    
-    public async Task BeginTransactionAsync(Connection connection, TransactionOptions transactionOptions, CancellationToken cancellationToken = default)
+
+    public async Task BeginTransactionAsync(Connection connection, TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -531,6 +534,7 @@ public sealed class GrpcLibSpanner : ISpannerLib
             {
                 Connection = ToProto(connection),
                 TransactionOptions = transactionOptions,
+                RequestOptions = requestOptions,
             }, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (RpcException exception)
