@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.29.1](https://github.com/googleapis/go-sql-spanner/compare/v1.29.0...v1.29.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* Update dependency io.netty:netty-transport-native-epoll to v4.2.22.final ([#996](https://github.com/googleapis/go-sql-spanner/issues/996)) ([80e8984](https://github.com/googleapis/go-sql-spanner/commit/80e8984169e48cd54f43ea31f93e6c6c5215a0db))
+
 ## [1.29.0](https://github.com/googleapis/go-sql-spanner/compare/v1.28.0...v1.29.0) (2026-12-11)
 
 
