@@ -848,7 +848,10 @@ func resolveAndValidateCredentials(credentialsFile, credentialsJSON string) ([]o
 		if err != nil {
 			return nil, spanner.ToSpannerError(err)
 		}
-		return []option.ClientOption{option.WithAuthCredentialsFile(credType, credentialsFile)}, nil
+		// Pass the already-read and validated bytes rather than the file path so
+		// the underlying client does not re-read the file later without size bounds
+		// or credential type checks.
+		return []option.ClientOption{option.WithAuthCredentialsJSON(credType, data)}, nil
 	}
 	if credentialsJSON != "" {
 		data, err := decodeCredentialJSON(credentialsJSON)
@@ -874,21 +877,7 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 	state := createConfiguredConnectionState(initialPropertyValues)
 
 	assignPropertyValueIfExists(state, propertyEndpoint, &connectorConfig.Host)
-	if connectorConfig.Host != "" {
-		opts = append(opts, option.WithEndpoint(connectorConfig.Host))
-	}
 	assignPropertyValueIfExists(state, propertyAuthority, &connectorConfig.Authority)
-	if connectorConfig.Authority != "" {
-		opts = append(opts, option.WithGRPCDialOption(grpc.WithAuthority(connectorConfig.Authority)))
-	}
-	credOpts, err := resolveAndValidateCredentials(
-		propertyCredentials.GetValueOrDefault(state),
-		propertyCredentialsJson.GetValueOrDefault(state),
-	)
-	if err != nil {
-		return nil, err
-	}
-	opts = append(opts, credOpts...)
 	config := spanner.ClientConfig{
 		//lint:ignore SA1019 Needs a change that is backwards compatible
 		SessionPoolConfig: spanner.DefaultSessionPoolConfig,
@@ -907,12 +896,39 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 			config.Type = spanner.OMNI
 		}
 	}
-	if propertyUsePlainText.GetValueOrDefault(state) && config.Type != spanner.OMNI {
+	usePlainText := propertyUsePlainText.GetValueOrDefault(state)
+	shouldAutoConfigEmulator := propertyAutoConfigEmulator.GetValueOrDefault(state)
+	if usePlainText && config.Type != spanner.OMNI {
 		opts = append(opts,
 			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
 			option.WithoutAuthentication())
 		config.DisableNativeMetrics = true
 	}
+	matchedEmulatorHost := false
+	if config.Type != spanner.OMNI && !usePlainText && !shouldAutoConfigEmulator {
+		emulatorHost := os.Getenv("SPANNER_EMULATOR_HOST")
+		if connectorConfig.Authority == "" && matchesEmulatorHost(connectorConfig.Host, emulatorHost) {
+			matchedEmulatorHost = true
+			opts = append(opts, emulatorClientOptions(connectorConfig.Host)...)
+			config.DisableNativeMetrics = true
+		} else if err := validateAuthenticatedEndpoint(connectorConfig.Host, connectorConfig.Authority); err != nil {
+			return nil, err
+		}
+	}
+	if connectorConfig.Host != "" && !matchedEmulatorHost && !shouldAutoConfigEmulator {
+		opts = append(opts, option.WithEndpoint(connectorConfig.Host))
+	}
+	if connectorConfig.Authority != "" {
+		opts = append(opts, option.WithGRPCDialOption(grpc.WithAuthority(connectorConfig.Authority)))
+	}
+	credOpts, err := resolveAndValidateCredentials(
+		propertyCredentials.GetValueOrDefault(state),
+		propertyCredentialsJson.GetValueOrDefault(state),
+	)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, credOpts...)
 	assignPropertyValueIfExists(state, propertyAutoBatchDml, &connectorConfig.AutoBatchDml)
 	assignPropertyValueIfExists(state, propertyAutoBatchDmlUpdateCount, &connectorConfig.AutoBatchDmlUpdateCount)
 	assignNegatedPropertyValueIfExists(state, propertyAutoBatchDmlUpdateCountVerification, &connectorConfig.DisableAutoBatchDmlUpdateCountVerification)

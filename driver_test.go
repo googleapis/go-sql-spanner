@@ -46,6 +46,9 @@ func silentClose(c io.Closer) {
 }
 
 func TestExtractDnsParts(t *testing.T) {
+	t.Setenv("SPANNER_EMULATOR_HOST", "")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
 	credsPath := filepath.Join(t.TempDir(), "test-creds.json")
 	if err := os.WriteFile(credsPath, []byte(`{"type":"service_account"}`), 0600); err != nil {
 		t.Fatalf("failed to write temp creds file: %v", err)
@@ -57,6 +60,7 @@ func TestExtractDnsParts(t *testing.T) {
 		wantConnectorConfig ConnectorConfig
 		wantSpannerConfig   spanner.ClientConfig
 		wantErr             bool
+		wantConnectorErr    bool
 	}{
 		{
 			input: "projects/p/instances/i/databases/d",
@@ -95,11 +99,7 @@ func TestExtractDnsParts(t *testing.T) {
 				Database: "d",
 				Params:   map[string]string{},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input: "spanner.googleapis.com/projects/p/instances/i/databases/d",
@@ -313,11 +313,7 @@ func TestExtractDnsParts(t *testing.T) {
 				Database: "d",
 				Params:   map[string]string{},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input: "postgresql://localhost:9010/projects/p/instances/i/databases/d?usePlainText=true",
@@ -365,11 +361,7 @@ func TestExtractDnsParts(t *testing.T) {
 				Database: "d",
 				Params:   map[string]string{},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input: "postgresql://user:password@localhost:5432/projects/p/instances/i/databases/d",
@@ -380,11 +372,7 @@ func TestExtractDnsParts(t *testing.T) {
 				Database: "d",
 				Params:   map[string]string{},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input: "postgresql:///projects/p/instances/i/databases/d",
@@ -432,11 +420,7 @@ func TestExtractDnsParts(t *testing.T) {
 					"useplaintext": "false",
 				},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input: "postgresql://user:password@remote-host:5432/projects/p/instances/i/databases/d",
@@ -447,11 +431,7 @@ func TestExtractDnsParts(t *testing.T) {
 				Database: "d",
 				Params:   map[string]string{},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input: "postgresql://[::1]/projects/p/instances/i/databases/d",
@@ -462,11 +442,7 @@ func TestExtractDnsParts(t *testing.T) {
 				Database: "d",
 				Params:   map[string]string{},
 			},
-			wantSpannerConfig: spanner.ClientConfig{
-				//lint:ignore SA1019 Needs a change that is backwards compatible
-				SessionPoolConfig: spanner.DefaultSessionPoolConfig,
-				UserAgent:         userAgent,
-			},
+			wantConnectorErr: true,
 		},
 		{
 			input:   "postgresql://invalid-url/mydb",
@@ -489,6 +465,18 @@ func TestExtractDnsParts(t *testing.T) {
 					t.Errorf("connector config mismatch for %q\n%v", tc.input, diff)
 				}
 				conn, err := newOrCachedConnector(&Driver{connectors: make(map[string]*connector)}, tc.input)
+				if tc.wantConnectorErr {
+					if diff := cmp.Diff(config, tc.wantConnectorConfig, cmp.AllowUnexported(ConnectorConfig{})); diff != "" {
+						t.Errorf("extracted connector config mismatch for %q\n%v", tc.input, diff)
+					}
+					if err == nil {
+						t.Fatalf("expected connector error for %q, got nil", tc.input)
+					}
+					if g, w := spanner.ErrCode(err), codes.InvalidArgument; g != w {
+						t.Errorf("connector error code mismatch for %q\nGot:  %v\nWant: %v", tc.input, g, w)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatalf("failed to get connector for %q: %v", tc.input, err)
 				}
@@ -950,15 +938,21 @@ func TestOmniConnectorConfig(t *testing.T) {
 func TestOmniConfigurator(t *testing.T) {
 	t.Run("configurator mutating Type fails fast", func(t *testing.T) {
 		cfg := ConnectorConfig{
-			Host:     "localhost:9010",
+			Host:     "spanner.googleapis.com",
 			Database: "test-db",
 			Configurator: func(config *spanner.ClientConfig, opts *[]option.ClientOption) {
 				config.Type = spanner.OMNI
 			},
 		}
 		_, err := createConnector(&Driver{}, cfg)
+		if err == nil {
+			t.Fatalf("expected error when Configurator mutates Type, got nil")
+		}
 		if g, w := spanner.ErrCode(err), codes.InvalidArgument; g != w {
 			t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
+		}
+		if !strings.Contains(err.Error(), "cannot change spanner instance type in Configurator") {
+			t.Errorf("error message mismatch\nGot:  %q\nWant substring: %q", err.Error(), "cannot change spanner instance type in Configurator")
 		}
 	})
 
@@ -2041,24 +2035,19 @@ func TestRetryAbortsInternally(t *testing.T) {
 }
 
 // verifyCredentialOption inspects the connector's options slice to verify that the
-// expected google.golang.org/api option.WithAuthCredentialsFile or option.WithAuthCredentialsJSON
-// option was constructed with the correct credential type and payload.
+// expected google.golang.org/api option.WithAuthCredentialsJSON option was constructed
+// with the correct credential type and payload, and that raw file paths are not forwarded.
 // Note: reflection is used here because google.golang.org/api unexports its concrete
 // ClientOption struct types and fields.
-func verifyCredentialOption(t *testing.T, options []option.ClientOption, wantType option.CredentialsType, wantFile string, wantJSON []byte) {
+func verifyCredentialOption(t *testing.T, options []option.ClientOption, wantType option.CredentialsType, wantJSON []byte) {
 	t.Helper()
+
 	for _, opt := range options {
 		val := reflect.ValueOf(opt)
 		if val.Kind() == reflect.Struct {
 			typeName := val.Type().Name()
 			if typeName == "withAuthCredentialsFile" {
-				if g, w := option.CredentialsType(val.FieldByName("credsType").String()), wantType; g != w {
-					t.Errorf("credsType mismatch\nGot:  %v\nWant: %v", g, w)
-				}
-				if g, w := val.FieldByName("filename").String(), wantFile; g != w {
-					t.Errorf("filename mismatch\nGot:  %v\nWant: %v", g, w)
-				}
-				return
+				t.Fatalf("unexpected withAuthCredentialsFile option found; credentials files must be passed as validated JSON bytes")
 			}
 			if typeName == "withAuthCredentialsJSON" {
 				if g, w := option.CredentialsType(val.FieldByName("credsType").String()), wantType; g != w {
@@ -2111,7 +2100,6 @@ func TestCreateConnector_Credentials(t *testing.T) {
 		wantCode       codes.Code
 		wantErrMsg     string
 		wantOptionType option.CredentialsType
-		wantFile       string
 		wantJSON       []byte
 	}{
 		{
@@ -2184,7 +2172,7 @@ func TestCreateConnector_Credentials(t *testing.T) {
 				"credentials": serviceAccountFile,
 			},
 			wantOptionType: option.ServiceAccount,
-			wantFile:       serviceAccountFile,
+			wantJSON:       []byte(validServiceAccount),
 		},
 		{
 			name: "valid authorized_user file",
@@ -2192,7 +2180,7 @@ func TestCreateConnector_Credentials(t *testing.T) {
 				"credentials": authorizedUserFile,
 			},
 			wantOptionType: option.AuthorizedUser,
-			wantFile:       authorizedUserFile,
+			wantJSON:       []byte(validAuthorizedUser),
 		},
 		{
 			name: "rejected external_account json",
@@ -2404,7 +2392,7 @@ func TestCreateConnector_Credentials(t *testing.T) {
 					t.Fatalf("expected connector, got nil")
 				}
 				if tc.wantOptionType != "" {
-					verifyCredentialOption(t, c.options, tc.wantOptionType, tc.wantFile, tc.wantJSON)
+					verifyCredentialOption(t, c.options, tc.wantOptionType, tc.wantJSON)
 				}
 			}
 		})
