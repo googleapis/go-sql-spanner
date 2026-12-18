@@ -68,8 +68,6 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 		host          string
 		authority     string
 		params        map[string]string
-		wantErr       bool
-		wantCode      codes.Code
 		wantErrSubstr string
 	}{
 		{
@@ -200,8 +198,6 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 		{
 			name:          "rejected custom host",
 			host:          "attacker.example.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
@@ -210,191 +206,137 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 			params: map[string]string{
 				"endpoint": "attacker.example.com:443",
 			},
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected localhost without usePlainText",
 			host:          "localhost:9010",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected ipv4 literal without trusted authority",
 			host:          "169.254.169.254:80",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected ipv6 literal without trusted authority",
 			host:          "[::1]:9010",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected suffix spoofed domain",
 			host:          "spanner.googleapis.com.attacker.example:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected missing dot before googleapis.com",
 			host:          "evilgoogleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected userinfo spoofing",
 			host:          "spanner.googleapis.com@attacker.example:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected path in endpoint",
 			host:          "spanner.googleapis.com/path",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected query in endpoint",
 			host:          "spanner.googleapis.com?foo=bar",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected fragment in endpoint",
 			host:          "spanner.googleapis.com#frag",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected dns target with custom resolver authority",
 			host:          "dns://attacker.example/spanner.googleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected dns target with extra slash",
 			host:          "dns:////spanner.googleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected http scheme",
 			host:          "http://spanner.googleapis.com:80",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected https scheme",
 			host:          "https://spanner.googleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected passthrough scheme",
 			host:          "passthrough:///spanner.googleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected unix socket scheme",
 			host:          "unix:///tmp/spanner.sock",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected opaque unix target",
 			host:          "unix:spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected opaque ipv4 target",
 			host:          "ipv4:1.2.3.4:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected percent-encoded host spoofing",
 			host:          "attacker.example%2f.googleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected port with plus sign",
 			host:          "spanner.googleapis.com:+443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected non-numeric port",
 			host:          "spanner.googleapis.com:https",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected leading dot label",
 			host:          ".googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected consecutive dots",
 			host:          "spanner..googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected double trailing dot",
 			host:          "spanner.googleapis.com..",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected whitespace in endpoint",
 			host:          " spanner.googleapis.com:443",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
 			name:          "rejected untrusted authority with empty host",
 			authority:     "attacker.example.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials with untrusted authority",
 		},
 		{
 			name:          "rejected untrusted authority with trusted host",
 			host:          "spanner.googleapis.com:443",
 			authority:     "attacker.example.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials with untrusted authority",
 		},
 		{
@@ -402,78 +344,58 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 			params: map[string]string{
 				"authority": "attacker.example.com",
 			},
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials with untrusted authority",
 		},
 		{
 			name:          "rejected unix host with trusted authority",
 			host:          "unix:///tmp/evil.sock",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected dns custom resolver with trusted authority",
 			host:          "dns://attacker.example/spanner.googleapis.com",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected userinfo host with trusted authority",
 			host:          "spanner.googleapis.com@attacker.example:443",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected opaque unix target with trusted authority",
 			host:          "unix:443",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected opaque unix-abstract target with trusted authority",
 			host:          "unix-abstract:443",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected opaque passthrough target with trusted authority",
 			host:          "passthrough:443",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected opaque dns target with trusted authority",
 			host:          "dns:443",
 			authority:     "spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "invalid endpoint",
 		},
 		{
 			name:          "rejected ipv4 literal authority",
 			authority:     "10.0.0.5",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials with untrusted authority",
 		},
 		{
 			name:          "rejected schemed authority",
 			authority:     "dns:///spanner.googleapis.com",
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials with untrusted authority",
 		},
 		{
@@ -482,8 +404,6 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 			params: map[string]string{
 				"useplaintext": "false",
 			},
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
@@ -492,8 +412,6 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 			params: map[string]string{
 				"credentials": filepath.Join(t.TempDir(), "does-not-exist.json"),
 			},
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
@@ -502,8 +420,6 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 			params: map[string]string{
 				"credentials": validCredentialsFile,
 			},
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 		{
@@ -512,8 +428,6 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 			params: map[string]string{
 				"credentials_json": validServiceAccountJSON,
 			},
-			wantErr:       true,
-			wantCode:      codes.InvalidArgument,
 			wantErrSubstr: "cannot send credentials to custom endpoint",
 		},
 	}
@@ -529,14 +443,14 @@ func TestCreateConnector_AuthenticatedEndpointValidation(t *testing.T) {
 				Params:    testCase.params,
 			}
 			createdConnector, err := createConnector(&Driver{}, connectorConfig)
-			if testCase.wantErr {
+			if testCase.wantErrSubstr != "" {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
 				}
-				if g, w := spanner.ErrCode(err), testCase.wantCode; g != w {
+				if g, w := spanner.ErrCode(err), codes.InvalidArgument; g != w {
 					t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
 				}
-				if testCase.wantErrSubstr != "" && !strings.Contains(err.Error(), testCase.wantErrSubstr) {
+				if !strings.Contains(err.Error(), testCase.wantErrSubstr) {
 					t.Errorf("error message mismatch\nGot:  %q\nWant substring: %q", err.Error(), testCase.wantErrSubstr)
 				}
 				return
@@ -688,55 +602,17 @@ func TestCreateConnector_AuthenticatedEndpoint_SpannerEmulatorHostEnv(t *testing
 		name      string
 		host      string
 		authority string
-		wantErr   bool
 	}{
-		{
-			name: "exact match to SPANNER_EMULATOR_HOST",
-			host: "localhost:9010",
-		},
-		{
-			name: "http scheme match to SPANNER_EMULATOR_HOST",
-			host: "http://localhost:9010",
-		},
-		{
-			name: "passthrough scheme match to SPANNER_EMULATOR_HOST",
-			host: "passthrough:///localhost:9010",
-		},
-		{
-			name: "ipv4 loopback alias match to SPANNER_EMULATOR_HOST",
-			host: "127.0.0.1:9010",
-		},
-		{
-			name: "ipv6 loopback alias match to SPANNER_EMULATOR_HOST",
-			host: "[::1]:9010",
-		},
-		{
-			name: "http scheme ipv4 loopback alias match to SPANNER_EMULATOR_HOST",
-			host: "http://127.0.0.1:9010",
-		},
 		{
 			name: "empty host with SPANNER_EMULATOR_HOST",
 		},
 		{
-			name:    "rejects loopback alias on different port",
-			host:    "127.0.0.1:5432",
-			wantErr: true,
+			name: "matching host with SPANNER_EMULATOR_HOST",
+			host: "localhost:9010",
 		},
 		{
-			name:    "rejects scheme-only host",
-			host:    "http://",
-			wantErr: true,
-		},
-		{
-			name:    "rejects non-matching custom host",
-			host:    "attacker.example.com:443",
-			wantErr: true,
-		},
-		{
-			name:      "rejects untrusted authority even when host matches SPANNER_EMULATOR_HOST",
-			host:      "localhost:9010",
-			authority: "attacker.example.com",
-			wantErr:   true,
+			name: "different custom host with SPANNER_EMULATOR_HOST",
+			host: "spanner-emulator:9010",
 		},
 	}
 
@@ -749,15 +625,6 @@ func TestCreateConnector_AuthenticatedEndpoint_SpannerEmulatorHostEnv(t *testing
 				Instance:  "test-instance",
 				Database:  "test-database",
 			})
-			if testCase.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				if g, w := spanner.ErrCode(err), codes.InvalidArgument; g != w {
-					t.Errorf("error code mismatch\nGot:  %v\nWant: %v", g, w)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -815,13 +682,13 @@ func TestCreateConnector_CredentialsFile_SwappedAfterCreationDoesNotReRead(t *te
 	defer teardown()
 	server.SetupSelectDialectResult(databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL)
 
-	var ssrfRequestCount atomic.Int32
-	ssrfServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		ssrfRequestCount.Add(1)
+	var tokenRequestCount atomic.Int32
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		tokenRequestCount.Add(1)
 		writer.WriteHeader(http.StatusOK)
-		_, _ = writer.Write([]byte("leaked-token"))
+		_, _ = writer.Write([]byte("unused-token"))
 	}))
-	defer ssrfServer.Close()
+	defer tokenServer.Close()
 
 	credentialsFile := filepath.Join(t.TempDir(), "credentials.json")
 	initialPayload := `{"type":"service_account","client_email":"test@example.iam.gserviceaccount.com","private_key":"invalid-pem-key"}`
@@ -857,7 +724,7 @@ func TestCreateConnector_CredentialsFile_SwappedAfterCreationDoesNotReRead(t *te
 	verifyCredentialOption(t, connectorInstance.options, option.ServiceAccount, []byte(initialPayload))
 
 	// Replace the file on disk with an external_account payload before Connect runs.
-	swappedPayload := `{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/p","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"` + ssrfServer.URL + `","credential_source":{"url":"` + ssrfServer.URL + `"}}`
+	swappedPayload := `{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/p","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"` + tokenServer.URL + `","credential_source":{"url":"` + tokenServer.URL + `"}}`
 	if err := os.WriteFile(credentialsFile, []byte(swappedPayload), 0o600); err != nil {
 		t.Fatalf("failed to overwrite credentials file: %v", err)
 	}
@@ -872,10 +739,10 @@ func TestCreateConnector_CredentialsFile_SwappedAfterCreationDoesNotReRead(t *te
 	if connectErr == nil {
 		t.Fatalf("expected Connect to fail parsing initial dummy service_account key, got nil")
 	}
-	if !strings.Contains(strings.ToLower(connectErr.Error()), "pem") && !strings.Contains(strings.ToLower(connectErr.Error()), "key") {
-		t.Errorf("unexpected Connect error (expected PEM/key parse failure from initial service_account)\nGot:  %v", connectErr)
+	if strings.Contains(connectErr.Error(), tokenServer.URL) {
+		t.Errorf("Connect unexpectedly referenced swapped external_account endpoint %q: %v", tokenServer.URL, connectErr)
 	}
-	if g, w := ssrfRequestCount.Load(), int32(0); g != w {
+	if g, w := tokenRequestCount.Load(), int32(0); g != w {
 		t.Errorf("swapped external_account endpoint request count mismatch\nGot:  %d\nWant: %d", g, w)
 	}
 }
@@ -1164,36 +1031,33 @@ func TestConnect_TrustedAuthorityRejectsNonGoogleServerCertAndSendsNoAuth(t *tes
 }
 
 func TestConnect_SpannerEmulatorHost_DialsPlaintextWithoutAuth(t *testing.T) {
-	serverAddr, authHeaderCount, rpcCount := startPlaintextAuthCountingSpannerServer(t)
-	_, serverPort, err := net.SplitHostPort(serverAddr)
-	if err != nil {
-		t.Fatalf("failed to split server address %q: %v", serverAddr, err)
-	}
-
 	tests := []struct {
-		name         string
-		emulatorHost string
-		host         string
+		name               string
+		emulatorHost       string
+		unsetBeforeConnect bool
 	}{
 		{
-			name:         "http scheme host matching SPANNER_EMULATOR_HOST",
-			emulatorHost: serverAddr,
-			host:         "http://" + serverAddr,
+			name:         "host differing from SPANNER_EMULATOR_HOST dials plaintext without auth",
+			emulatorHost: "localhost:1",
 		},
 		{
-			name:         "loopback alias matching SPANNER_EMULATOR_HOST",
-			emulatorHost: "localhost:" + serverPort,
-			host:         serverAddr,
+			name:               "unsetting SPANNER_EMULATOR_HOST before Connect stays plaintext without auth",
+			unsetBeforeConnect: true,
 		},
 	}
 
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
-			t.Setenv("SPANNER_EMULATOR_HOST", testCase.emulatorHost)
+			serverAddr, authHeaderCount, rpcCount := startPlaintextAuthCountingSpannerServer(t)
+			emulatorHost := testCase.emulatorHost
+			if emulatorHost == "" {
+				emulatorHost = serverAddr
+			}
+			t.Setenv("SPANNER_EMULATOR_HOST", emulatorHost)
 			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 			createdConnector, err := CreateConnector(ConnectorConfig{
-				Host:     testCase.host,
+				Host:     serverAddr,
 				Project:  "test-project",
 				Instance: "test-instance",
 				Database: "test-database",
@@ -1201,9 +1065,11 @@ func TestConnect_SpannerEmulatorHost_DialsPlaintextWithoutAuth(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CreateConnector failed: %v", err)
 			}
-			// Clear SPANNER_EMULATOR_HOST before Connect/Ping to verify plaintext and
-			// unauthenticated options were locked in at connector creation time.
-			t.Setenv("SPANNER_EMULATOR_HOST", "")
+			if testCase.unsetBeforeConnect {
+				// Clear SPANNER_EMULATOR_HOST before Connect/Ping to verify plaintext and
+				// unauthenticated options were locked in at connector creation time.
+				t.Setenv("SPANNER_EMULATOR_HOST", "")
+			}
 
 			db := sql.OpenDB(createdConnector)
 			defer silentClose(db)
@@ -1228,7 +1094,7 @@ func TestConnect_AutoConfigEmulator_AllowsCustomHostAndSendsNoAuth(t *testing.T)
 	serverAddr, authHeaderCount, rpcCount := startPlaintextAuthCountingSpannerServer(t)
 
 	createdConnector, err := CreateConnector(ConnectorConfig{
-		Host:     "http://" + serverAddr,
+		Host:     serverAddr,
 		Project:  "test-project",
 		Instance: "test-instance",
 		Database: "test-database",

@@ -21,11 +21,7 @@ import (
 	"strings"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/api/option"
-	"google.golang.org/api/option/internaloption"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 )
@@ -68,7 +64,7 @@ func validateAuthenticatedEndpoint(host, authority string) error {
 	if !ok || !isTrustedGoogleDomain(endpointHost, universeDomain) {
 		return spanner.ToSpannerError(status.Errorf(
 			codes.InvalidArgument,
-			"cannot send credentials to custom endpoint %q; endpoint must match %q or a subdomain (set usePlainText=true or autoConfigEmulator=true for the emulator, type=OMNI for Spanner Omni, or configure a custom endpoint via Configurator)",
+			"cannot send credentials to custom endpoint %q; endpoint must match %q or a subdomain (set use_plain_text=true or auto_config_emulator=true for the emulator, type=OMNI for Spanner Omni, or configure a custom endpoint via Configurator)",
 			host,
 			universeDomain,
 		))
@@ -97,52 +93,6 @@ func trustedUniverseDomain() string {
 		return defaultUniverseDomain
 	}
 	return domain
-}
-
-func matchesEmulatorHost(host, emulatorHost string) bool {
-	if host == "" || emulatorHost == "" {
-		return false
-	}
-	normalizedHost := stripEmulatorScheme(host)
-	normalizedEmulator := stripEmulatorScheme(emulatorHost)
-	if normalizedHost == "" || normalizedEmulator == "" {
-		return false
-	}
-	if strings.EqualFold(normalizedHost, normalizedEmulator) {
-		return true
-	}
-	// Treat loopback aliases (localhost, 127.0.0.1, ::1) on the same port as matching
-	// so setups like SPANNER_EMULATOR_HOST=127.0.0.1:9010 work with localhost:9010 DSNs.
-	hostName, hostPort, hostErr := net.SplitHostPort(normalizedHost)
-	emulatorName, emulatorPort, emulatorErr := net.SplitHostPort(normalizedEmulator)
-	return hostErr == nil && emulatorErr == nil && hostPort == emulatorPort && isLoopbackHost(hostName) && isLoopbackHost(emulatorName)
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ipAddress := net.ParseIP(host)
-	return ipAddress != nil && ipAddress.IsLoopback()
-}
-
-func stripEmulatorScheme(endpoint string) string {
-	trimmed := strings.TrimSpace(endpoint)
-	for _, prefix := range []string{"http://", "https://", "passthrough:///"} {
-		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
-			return trimmed[len(prefix):]
-		}
-	}
-	return trimmed
-}
-
-func emulatorClientOptions(host string) []option.ClientOption {
-	return []option.ClientOption{
-		option.WithEndpoint("passthrough:///" + stripEmulatorScheme(host)),
-		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
-		option.WithoutAuthentication(),
-		internaloption.SkipDialSettingsValidation(),
-	}
 }
 
 func parseEndpointHost(endpoint string) (string, bool) {

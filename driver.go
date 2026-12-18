@@ -421,10 +421,19 @@ func CreateConnector(config ConnectorConfig) (driver.Connector, error) {
 type ConnectorConfig struct {
 	// Host is the Spanner host that the connector should connect to.
 	// Leave this empty to use the standard Spanner API endpoint.
+	// For authenticated connections, Host must belong to the configured Google
+	// universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN)
+	// unless Authority is set to a trusted Google domain. To connect to another
+	// endpoint without credentials, set use_plain_text=true, auto_config_emulator=true,
+	// type=OMNI, or SPANNER_EMULATOR_HOST. To configure a custom endpoint or
+	// universe domain programmatically, leave Host empty and pass
+	// option.WithEndpoint or option.WithUniverseDomain via Configurator.
 	Host string
 
-	// The expected server name in the TLS handshake.
+	// Authority is the expected server name in the TLS handshake.
 	// Leave this empty to use the endpoint hostname.
+	// For authenticated connections, Authority must belong to the configured Google
+	// universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN).
 	Authority string
 
 	// Project, Instance, and Database identify the database that the connector
@@ -904,18 +913,21 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 			option.WithoutAuthentication())
 		config.DisableNativeMetrics = true
 	}
-	matchedEmulatorHost := false
 	if config.Type != spanner.OMNI && !usePlainText && !shouldAutoConfigEmulator {
-		emulatorHost := os.Getenv("SPANNER_EMULATOR_HOST")
-		if connectorConfig.Authority == "" && matchesEmulatorHost(connectorConfig.Host, emulatorHost) {
-			matchedEmulatorHost = true
-			opts = append(opts, emulatorClientOptions(connectorConfig.Host)...)
+		if os.Getenv("SPANNER_EMULATOR_HOST") != "" {
+			// The Spanner client always connects to the emulator without TLS or credentials.
+			// Lock those options in now so unsetting SPANNER_EMULATOR_HOST later cannot turn
+			// this connector into an authenticated connection to an unvalidated endpoint.
+			opts = append(opts,
+				option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+				option.WithoutAuthentication(),
+				internaloption.SkipDialSettingsValidation())
 			config.DisableNativeMetrics = true
 		} else if err := validateAuthenticatedEndpoint(connectorConfig.Host, connectorConfig.Authority); err != nil {
 			return nil, err
 		}
 	}
-	if connectorConfig.Host != "" && !matchedEmulatorHost && !shouldAutoConfigEmulator {
+	if connectorConfig.Host != "" {
 		opts = append(opts, option.WithEndpoint(connectorConfig.Host))
 	}
 	if connectorConfig.Authority != "" {
