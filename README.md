@@ -61,6 +61,7 @@ db.ExecContext(ctx, "INSERT INTO tweets (id, text, rts) VALUES (@id, @text, @rts
 
 When connected to a PostgreSQL-dialect Spanner database, you can also use PostgreSQL-style
 query parameters `$1, $2, ..., $n`. These query parameters are handled as positional parameters.
+Without argument names, `$n` takes the value of the n-th argument, whatever order the parameters appear in the statement.
 
 ```go
 db.QueryContext(ctx, "SELECT id, text FROM tweets WHERE likes > $1", 500)
