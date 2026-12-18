@@ -424,7 +424,7 @@ type ConnectorConfig struct {
 	// For authenticated connections, Host must belong to the configured Google
 	// universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN)
 	// unless Authority is set to a trusted Google domain. To connect to another
-	// endpoint without credentials, set use_plain_text=true, auto_config_emulator=true,
+	// endpoint without Google credentials, set use_plain_text=true, auto_config_emulator=true,
 	// type=OMNI, or SPANNER_EMULATOR_HOST. To configure a custom endpoint or
 	// universe domain programmatically, leave Host empty and pass
 	// option.WithEndpoint or option.WithUniverseDomain via Configurator.
@@ -914,7 +914,10 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 		config.DisableNativeMetrics = true
 	}
 	if config.Type != spanner.OMNI && !usePlainText && !shouldAutoConfigEmulator {
-		if os.Getenv("SPANNER_EMULATOR_HOST") != "" {
+		if err := validateAuthenticatedEndpoint(connectorConfig.Host, connectorConfig.Authority); err != nil {
+			if os.Getenv("SPANNER_EMULATOR_HOST") == "" {
+				return nil, err
+			}
 			// The Spanner client always connects to the emulator without TLS or credentials.
 			// Lock those options in now so unsetting SPANNER_EMULATOR_HOST later cannot turn
 			// this connector into an authenticated connection to an unvalidated endpoint.
@@ -923,8 +926,6 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 				option.WithoutAuthentication(),
 				internaloption.SkipDialSettingsValidation())
 			config.DisableNativeMetrics = true
-		} else if err := validateAuthenticatedEndpoint(connectorConfig.Host, connectorConfig.Authority); err != nil {
-			return nil, err
 		}
 	}
 	if connectorConfig.Host != "" {
