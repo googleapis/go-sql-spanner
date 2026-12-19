@@ -203,19 +203,22 @@ internal class GrpcBidiConnection(GrpcLibSpanner spanner, Pool pool, long id) : 
         };
     }
 
-    public override CommitResponse? WriteMutations(BatchWriteRequest.Types.MutationGroup mutations)
+    public override CommitResponse? WriteMutations(BatchWriteRequest.Types.MutationGroup mutations,
+        RequestOptions? requestOptions = null)
     {
-        var response = ExecuteBidi(CreateWriteMutationsRequest(mutations));
-        return response.WriteMutationsResponse?.CommitTimestamp != null ? response.WriteMutationsResponse : null;
-    }
-    
-    public override async Task<CommitResponse?> WriteMutationsAsync(BatchWriteRequest.Types.MutationGroup mutations, CancellationToken cancellationToken = default)
-    {
-        var response = await ExecuteBidiAsync(CreateWriteMutationsRequest(mutations), cancellationToken).ConfigureAwait(false);
+        var response = ExecuteBidi(CreateWriteMutationsRequest(mutations, requestOptions));
         return response.WriteMutationsResponse?.CommitTimestamp != null ? response.WriteMutationsResponse : null;
     }
 
-    private ConnectionStreamRequest CreateWriteMutationsRequest(BatchWriteRequest.Types.MutationGroup mutations)
+    public override async Task<CommitResponse?> WriteMutationsAsync(BatchWriteRequest.Types.MutationGroup mutations,
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default)
+    {
+        var response = await ExecuteBidiAsync(CreateWriteMutationsRequest(mutations, requestOptions), cancellationToken).ConfigureAwait(false);
+        return response.WriteMutationsResponse?.CommitTimestamp != null ? response.WriteMutationsResponse : null;
+    }
+
+    private ConnectionStreamRequest CreateWriteMutationsRequest(BatchWriteRequest.Types.MutationGroup mutations,
+        RequestOptions? requestOptions)
     {
         return new ConnectionStreamRequest
         {
@@ -223,6 +226,7 @@ internal class GrpcBidiConnection(GrpcLibSpanner spanner, Pool pool, long id) : 
             {
                 Connection = GrpcLibSpanner.ToProto(this),
                 Mutations = mutations,
+                RequestOptions = requestOptions,
             }
         };
     }

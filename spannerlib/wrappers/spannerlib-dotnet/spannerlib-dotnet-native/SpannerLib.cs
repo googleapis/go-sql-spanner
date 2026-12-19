@@ -43,9 +43,9 @@ public static class SpannerLib
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     public static extern Message CloseConnection(long poolId, long connectionId);
 
-    [DllImport(SpannerLibName, EntryPoint = "WriteMutations")]
+    [DllImport(SpannerLibName, EntryPoint = "WriteMutationsWithOptions")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
-    public static extern Message WriteMutations(long poolId, long connectionId, GoSlice mutations);
+    public static extern Message WriteMutationsWithOptions(long poolId, long connectionId, GoSlice mutations, GoSlice requestOptions);
 
     [DllImport(SpannerLibName, EntryPoint = "Execute")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]

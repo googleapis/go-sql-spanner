@@ -87,11 +87,18 @@ public interface ISpannerLib : IDisposable
     /// </summary>
     /// <param name="connection">The connection to use to write the mutations</param>
     /// <param name="mutations">The mutations to write</param>
+    /// <param name="requestOptions">
+    /// Optional request options for writing the mutations. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used, and non-empty values override connection-level settings.
+    /// Inside a transaction, these options only take effect if the transaction has not yet started on Spanner
+    /// (before any statement is executed in the transaction).
+    /// </param>
     /// <returns>
     /// The CommitResponse of the read/write transaction that was created to write the mutations, or null if the
     /// mutations were buffered in an active transaction on the connection.
     /// </returns>
-    public CommitResponse? WriteMutations(Connection connection, BatchWriteRequest.Types.MutationGroup mutations);
+    public CommitResponse? WriteMutations(Connection connection, BatchWriteRequest.Types.MutationGroup mutations,
+        RequestOptions? requestOptions = null);
 
     /// <summary>
     /// Writes an array of mutations to Spanner. The mutations are buffered in the current transaction of the given
@@ -101,12 +108,20 @@ public interface ISpannerLib : IDisposable
     /// </summary>
     /// <param name="connection">The connection to use to write the mutations</param>
     /// <param name="mutations">The mutations to write</param>
+    /// <param name="requestOptions">
+    /// Optional request options for writing the mutations. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used, and non-empty values override connection-level settings.
+    /// Inside a transaction, these options only take effect if the transaction has not yet started on Spanner
+    /// (before any statement is executed in the transaction).
+    /// </param>
     /// <param name="cancellationToken">The cancellation token</param>
     /// <returns>
     /// The CommitResponse of the read/write transaction that was created to write the mutations, or null if the
     /// mutations were buffered in an active transaction on the connection.
     /// </returns>
-    public Task<CommitResponse?> WriteMutationsAsync(Connection connection, BatchWriteRequest.Types.MutationGroup mutations, CancellationToken cancellationToken = default);
+    public Task<CommitResponse?> WriteMutationsAsync(Connection connection,
+        BatchWriteRequest.Types.MutationGroup mutations, RequestOptions? requestOptions = null,
+        CancellationToken cancellationToken = default);
     
     /// <summary>
     /// Executes a SQL statement of any type on the given connection.
