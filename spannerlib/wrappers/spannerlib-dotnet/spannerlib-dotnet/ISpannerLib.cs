@@ -275,8 +275,16 @@ public interface ISpannerLib : IDisposable
     /// The options for the new transaction. The default is to create a read/write transaction. Set the ReadOnly option
     /// to create a read-only transaction.
     /// </param>
-    public void BeginTransaction(Connection connection, TransactionOptions transactionOptions);
-    
+    /// <param name="requestOptions">
+    /// Optional request options for a read/write transaction. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used; <see cref="RequestOptions.RequestTag"/> is ignored.
+    /// <see cref="RequestOptions.Priority"/> sets the priority for the commit request only, not for queries or DML
+    /// statements in the transaction. Values set here override connection-level defaults for this transaction only.
+    /// Ignored for read-only transactions.
+    /// </param>
+    public void BeginTransaction(Connection connection, TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null);
+
     /// <summary>
     /// Starts a new transaction on this connection. A connection can have at most one transaction at any time. All
     /// transactions, including read-only transactions, must be either committed or rolled back.
@@ -286,8 +294,16 @@ public interface ISpannerLib : IDisposable
     /// The options for the new transaction. The default is to create a read/write transaction. Set the ReadOnly option
     /// to create a read-only transaction.
     /// </param>
+    /// <param name="requestOptions">
+    /// Optional request options for a read/write transaction. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used; <see cref="RequestOptions.RequestTag"/> is ignored.
+    /// <see cref="RequestOptions.Priority"/> sets the priority for the commit request only, not for queries or DML
+    /// statements in the transaction. Values set here override connection-level defaults for this transaction only.
+    /// Ignored for read-only transactions.
+    /// </param>
     /// <param name="cancellationToken">The cancellation token</param>
-    public Task BeginTransactionAsync(Connection connection, TransactionOptions transactionOptions, CancellationToken cancellationToken = default);
+    public Task BeginTransactionAsync(Connection connection, TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default);
     
     /// <summary>
     /// Commits the current transaction on this connection.
