@@ -47,9 +47,9 @@ import (
 	"github.com/googleapis/gax-go/v2"
 	"github.com/googleapis/go-sql-spanner/connectionstate"
 	"github.com/googleapis/go-sql-spanner/parser"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
-	"google.golang.org/api/option/internaloption"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -385,6 +385,12 @@ type Driver struct {
 	mu                  sync.Mutex
 	connectors          map[string]*connector
 	connectorUsageCount map[string]int
+	singleFlight        singleflight.Group
+
+	// Synchronization hooks used exclusively in unit tests to deterministically
+	// simulate concurrent execution interleavings and race conditions.
+	connectorCreationBarrier func()
+	postSingleFlightBarrier  func(*connector)
 }
 
 // Open opens a connection to a Google Cloud Spanner database.
@@ -701,34 +707,111 @@ type connector struct {
 	dbIsolation sql.IsolationLevel
 }
 
-func newOrCachedConnector(d *Driver, dsn string) (*connector, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.connectors == nil {
-		d.connectors = make(map[string]*connector)
-	}
-	if d.connectorUsageCount == nil {
-		d.connectorUsageCount = make(map[string]int)
-	}
+func newOrCachedConnector(driver *Driver, dsn string) (*connector, error) {
 	cacheKey := dsnCacheKey(dsn)
-	if c, ok := d.connectors[cacheKey]; ok {
-		d.connectorUsageCount[cacheKey]++
-		return c, nil
-	}
+	// Loop until we obtain an active connector. In the rare event that a
+	// connector is closed or evicted concurrently before its usage count can
+	// be incremented, we evict the stale connector (if still cached) and retry.
+	for {
+		driver.mu.Lock()
+		if driver.connectors == nil {
+			driver.connectors = make(map[string]*connector)
+		}
+		if driver.connectorUsageCount == nil {
+			driver.connectorUsageCount = make(map[string]int)
+		}
+		if existingConnector := driver.getCachedConnector(cacheKey, true); existingConnector != nil {
+			driver.mu.Unlock()
+			return existingConnector, nil
+		}
+		driver.mu.Unlock()
 
+		connectorInterface, err, _ := driver.singleFlight.Do(cacheKey, func() (any, error) {
+			if driver.connectorCreationBarrier != nil {
+				driver.connectorCreationBarrier()
+			}
+
+			driver.mu.Lock()
+			if existingConnector := driver.getCachedConnector(cacheKey, false); existingConnector != nil {
+				driver.mu.Unlock()
+				return existingConnector, nil
+			}
+			driver.mu.Unlock()
+
+			return driver.createAndCacheConnector(dsn, cacheKey)
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		createdConnector, ok := connectorInterface.(*connector)
+		if !ok || createdConnector == nil {
+			return nil, spanner.ToSpannerError(status.Error(codes.Internal, "unexpected connector type returned during initialization"))
+		}
+		if driver.postSingleFlightBarrier != nil {
+			driver.postSingleFlightBarrier(createdConnector)
+		}
+		driver.mu.Lock()
+		createdConnector.closerMu.RLock()
+		isClosed := createdConnector.closed
+		createdConnector.closerMu.RUnlock()
+		if isClosed || driver.connectors[cacheKey] != createdConnector {
+			if driver.connectors[cacheKey] == createdConnector {
+				delete(driver.connectors, cacheKey)
+				delete(driver.connectorUsageCount, cacheKey)
+			}
+			driver.mu.Unlock()
+			continue
+		}
+		driver.connectorUsageCount[cacheKey]++
+		driver.mu.Unlock()
+		return createdConnector, nil
+	}
+}
+
+// getCachedConnector returns an active cached connector for the given cache key if one exists,
+// or evicts any stale closed connector found in the cache. Must be called while holding driver.mu.
+func (driver *Driver) getCachedConnector(cacheKey string, incrementUsage bool) *connector {
+	existingConnector, ok := driver.connectors[cacheKey]
+	if !ok {
+		return nil
+	}
+	existingConnector.closerMu.RLock()
+	isClosed := existingConnector.closed
+	existingConnector.closerMu.RUnlock()
+	if !isClosed {
+		if incrementUsage {
+			driver.connectorUsageCount[cacheKey]++
+		}
+		return existingConnector
+	}
+	delete(driver.connectors, cacheKey)
+	delete(driver.connectorUsageCount, cacheKey)
+	return nil
+}
+
+func (driver *Driver) createAndCacheConnector(dsn, cacheKey string) (*connector, error) {
 	connectorConfig, err := ExtractConnectorConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
-	c, err := createConnector(d, connectorConfig)
+	createdConnector, err := createConnector(driver, connectorConfig)
 	if err != nil {
 		return nil, err
 	}
-	c.cacheKey = cacheKey
-	d.connectors[cacheKey] = c
-	d.connectorUsageCount[cacheKey] = 1
-	return c, nil
+	createdConnector.cacheKey = cacheKey
+
+	driver.mu.Lock()
+	if driver.connectors == nil {
+		driver.connectors = make(map[string]*connector)
+	}
+	driver.connectors[cacheKey] = createdConnector
+	driver.mu.Unlock()
+
+	return createdConnector, nil
 }
+
+var disableLogClientOptionsOnce sync.Once
 
 const maxCredentialFileSize = 10 * 1024 * 1024 // 10MB limit
 
@@ -894,9 +977,11 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 		SessionPoolConfig: spanner.DefaultSessionPoolConfig,
 	}
 	// Disable client config logging by default.
-	if _, found := os.LookupEnv("GOOGLE_CLOUD_SPANNER_DISABLE_LOG_CLIENT_OPTIONS"); !found {
-		_ = os.Setenv("GOOGLE_CLOUD_SPANNER_DISABLE_LOG_CLIENT_OPTIONS", "true")
-	}
+	disableLogClientOptionsOnce.Do(func() {
+		if _, found := os.LookupEnv("GOOGLE_CLOUD_SPANNER_DISABLE_LOG_CLIENT_OPTIONS"); !found {
+			_ = os.Setenv("GOOGLE_CLOUD_SPANNER_DISABLE_LOG_CLIENT_OPTIONS", "true")
+		}
+	})
 
 	if _, ok := initialPropertyValues[propertyType.Key()]; ok {
 		assignPropertyValueIfExists(state, propertyType, &config.Type)
@@ -991,18 +1076,8 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 			expectedType, config.Type))
 	}
 	if propertyAutoConfigEmulator.GetValueOrDefault(state) {
-		if connectorConfig.Host == "" {
-			connectorConfig.Host = "localhost:9010"
-		}
-		schemeRemoved := regexp.MustCompile("^(http://|https://|passthrough:///)").ReplaceAllString(connectorConfig.Host, "")
-		emulatorOpts := []option.ClientOption{
-			option.WithEndpoint("passthrough:///" + schemeRemoved),
-			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
-			option.WithoutAuthentication(),
-			internaloption.SkipDialSettingsValidation(),
-		}
-		opts = append(emulatorOpts, opts...)
-		if err := autoConfigEmulator(context.Background(), connectorConfig.Host, connectorConfig.Project, connectorConfig.Instance, connectorConfig.Database, propertyDialect.GetValueOrDefault(state), opts); err != nil {
+		var err error
+		if opts, err = configureEmulator(&connectorConfig, state, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -1312,13 +1387,15 @@ func (c *connector) Close() error {
 	shouldClose := true
 	if c.cacheKey != "" {
 		c.driver.mu.Lock()
-		if usageCount, ok := c.driver.connectorUsageCount[c.cacheKey]; ok {
-			if usageCount == 1 {
-				delete(c.driver.connectors, c.cacheKey)
-				delete(c.driver.connectorUsageCount, c.cacheKey)
-			} else {
-				c.driver.connectorUsageCount[c.cacheKey] = usageCount - 1
-				shouldClose = false
+		if cachedConnector, ok := c.driver.connectors[c.cacheKey]; ok && cachedConnector == c {
+			if usageCount, ok := c.driver.connectorUsageCount[c.cacheKey]; ok {
+				if usageCount <= 1 {
+					delete(c.driver.connectors, c.cacheKey)
+					delete(c.driver.connectorUsageCount, c.cacheKey)
+				} else {
+					c.driver.connectorUsageCount[c.cacheKey] = usageCount - 1
+					shouldClose = false
+				}
 			}
 		}
 		c.driver.mu.Unlock()
@@ -1332,12 +1409,19 @@ func (c *connector) Close() error {
 func (c *connector) close() error {
 	c.logger.Debug("closing connector")
 	c.closerMu.Lock()
+	if c.closed {
+		c.closerMu.Unlock()
+		return nil
+	}
 	c.closed = true
 	c.closerMu.Unlock()
 
 	if c.cacheKey != "" {
 		c.driver.mu.Lock()
-		delete(c.driver.connectors, c.cacheKey)
+		if c.driver.connectors[c.cacheKey] == c {
+			delete(c.driver.connectors, c.cacheKey)
+			delete(c.driver.connectorUsageCount, c.cacheKey)
+		}
 		c.driver.mu.Unlock()
 	}
 
