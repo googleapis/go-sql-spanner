@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.29.1](https://github.com/googleapis/go-sql-spanner/compare/v1.29.0...v1.29.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* Update all dependencies ([#1000](https://github.com/googleapis/go-sql-spanner/issues/1000)) ([92e8dbb](https://github.com/googleapis/go-sql-spanner/commit/92e8dbbcef789cbf21d67013fb4843a4b584947a))
+* Update all dependencies to 6871568 ([#1002](https://github.com/googleapis/go-sql-spanner/issues/1002)) ([a949171](https://github.com/googleapis/go-sql-spanner/commit/a949171f2055952623af5c7aeed87e49bf1496d5))
+* Update dependency com.google.errorprone:error_prone_annotations to v2.54.0 ([#1001](https://github.com/googleapis/go-sql-spanner/issues/1001)) ([90e6ed7](https://github.com/googleapis/go-sql-spanner/commit/90e6ed7f4fd798c635e4945e5cd3552dad88dfa1))
+* Update dependency io.netty:netty-transport-native-epoll to v4.2.22.final ([#996](https://github.com/googleapis/go-sql-spanner/issues/996)) ([80e8984](https://github.com/googleapis/go-sql-spanner/commit/80e8984169e48cd54f43ea31f93e6c6c5215a0db))
+* Update protobuf monorepo ([#1003](https://github.com/googleapis/go-sql-spanner/issues/1003)) ([3c1552d](https://github.com/googleapis/go-sql-spanner/commit/3c1552df1f4ba2c4aaf005b6dac2b256d81646da))
+
 ## [1.29.0](https://github.com/googleapis/go-sql-spanner/compare/v1.28.0...v1.29.0) (2026-12-11)
 
 
