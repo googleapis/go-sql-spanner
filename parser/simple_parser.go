@@ -438,7 +438,7 @@ func (p *simpleParser) skipStatementHint() (bool, int) {
 		if bytes.HasPrefix(p.sql[p.pos:], postgreSqlStatementHintPrefix) {
 			startPos := p.pos
 			// Move to the end of this comment.
-			p.pos = p.statementParser.skipMultiLineComment(p.sql, p.pos)
+			p.pos, _ = p.statementParser.skipMultiLineComment(p.sql, p.pos)
 			// Note that this also returns true if the multiline comment is not terminated, and we just reached the
 			// end of the SQL string.
 			return true, startPos

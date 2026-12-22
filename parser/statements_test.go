@@ -86,14 +86,8 @@ func TestParseShowStatement(t *testing.T) {
 			input: "show vraible my_property",
 		},
 		{
-			// Garbled comment: consumes the rest of the string, causing:
-			// - GoogleSQL: EOF after VARIABLE keyword (error, nil gsqlWant).
-			// - PostgreSQL: EOF after variable identifier (success, pgWant with Identifier "variable").
+			// An unterminated comment is invalid in both dialects.
 			input: "show variable /*should have been a comment* my_property",
-			pgWant: &ParsedShowStatement{
-				query:      "show variable /*should have been a comment* my_property",
-				Identifier: Identifier{Parts: []string{"variable"}},
-			},
 		},
 		{
 			input: "show transaction isolation level",

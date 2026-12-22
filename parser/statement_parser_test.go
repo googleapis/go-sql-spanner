@@ -2454,8 +2454,8 @@ func TestSkip(t *testing.T) {
 			input: "/* comment /* GoogleSQL does not support nested comments */ select * from foo",
 			skipped: map[databasepb.DatabaseDialect]string{
 				databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL: "/* comment /* GoogleSQL does not support nested comments */",
-				databasepb.DatabaseDialect_POSTGRESQL:          "/* comment /* GoogleSQL does not support nested comments */ select * from foo",
 			},
+			invalid: map[databasepb.DatabaseDialect]bool{databasepb.DatabaseDialect_POSTGRESQL: true},
 		},
 		"nested comment 2": {
 			input: "/* comment /* GoogleSQL does not support nested comments */ But PostgreSQL does support them */ select * from foo ",
@@ -4010,5 +4010,35 @@ func init() {
 	for statement := range dmlStatements {
 		fuzzQuerySamples = append(fuzzQuerySamples, statement)
 		fuzzQuerySamples = append(fuzzQuerySamples, statement+" foo")
+	}
+}
+
+func TestUnclosedBlockComment(t *testing.T) {
+	for _, dialect := range []databasepb.DatabaseDialect{databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL, databasepb.DatabaseDialect_POSTGRESQL} {
+		t.Run(dialect.String(), func(t *testing.T) {
+			p, err := NewStatementParser(dialect, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sql := range []string{"/*", "select 1 /*/", "select ? /* café", "select 1 /* ok */ /* open"} {
+				if _, _, _, err := p.ParseParameters(sql); spanner.ErrCode(err) != codes.InvalidArgument {
+					t.Errorf("ParseParameters(%q) = %v, want InvalidArgument", sql, err)
+				}
+			}
+			if _, _, err := p.Split("select 1; /* missing end"); spanner.ErrCode(err) != codes.InvalidArgument {
+				t.Errorf("Split returned %v, want InvalidArgument", err)
+			}
+			if _, _, _, err := p.ParseParameters("select '/*' /* café */ -- /*"); err != nil {
+				t.Errorf("valid comment: %v", err)
+			}
+			if dialect == databasepb.DatabaseDialect_POSTGRESQL {
+				if _, _, _, err := p.ParseParameters("select 1 /* outer /* inner */"); spanner.ErrCode(err) != codes.InvalidArgument {
+					t.Errorf("unclosed outer comment: got %v, want InvalidArgument", err)
+				}
+				if _, _, _, err := p.ParseParameters("select 1 /* outer /* inner */*/"); err != nil {
+					t.Errorf("valid nested comment: %v", err)
+				}
+			}
+		})
 	}
 }
