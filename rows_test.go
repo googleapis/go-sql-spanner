@@ -168,8 +168,17 @@ func TestRows_Next_Interval(t *testing.T) {
 				t.Fatalf("got %v, want [%v nil %v]", dest, value, tc.array)
 			}
 			var scanned spanner.NullInterval
-			if err := scanned.Scan(dest[0]); err != nil || !reflect.DeepEqual(scanned, value) {
-				t.Fatalf("scanned %v, want %v, err %v", scanned, value, err)
+			if err := scanned.Scan(dest[0]); err != nil {
+				t.Fatalf("failed to scan interval: %v", err)
+			}
+			if !reflect.DeepEqual(scanned, value) {
+				t.Errorf("scanned %v, want %v", scanned, value)
+			}
+			if err := scanned.Scan(dest[1]); err != nil {
+				t.Fatalf("failed to scan NULL interval: %v", err)
+			}
+			if scanned.Valid {
+				t.Errorf("scanning NULL did not clear the previous interval: %v", scanned)
 			}
 		})
 	}
