@@ -594,6 +594,50 @@ func TestWithOpenExplicitTransactionBlock(t *testing.T) {
 	}, expectedTransactions{numReadWriteTx: 1})
 }
 
+func TestSingleDdlTerminator(t *testing.T) {
+	t.Parallel()
+
+	const ddl = "create table singers (id int64 primary key, name string(max) default ('a;b'))"
+	for _, tc := range []struct {
+		name, sql, want string
+	}{
+		{"no separator", ddl, ddl},
+		{"separator", ddl + ";", ddl},
+		{"trailing comments", ddl + "; /* comment */ -- end", ddl},
+		{"semicolon in comment", ddl + " -- comment;", ddl + " -- comment;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, server, teardown := setupTestDBConnection(t)
+			defer teardown()
+			response, err := anypb.New(&emptypb.Empty{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.TestDatabaseAdmin.SetResps([]proto.Message{
+				&longrunningpb.Operation{
+					Done:   true,
+					Result: &longrunningpb.Operation_Response{Response: response},
+					Name:   "test-operation",
+				},
+			})
+
+			rows, err := db.QueryContext(context.Background(), tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer silentClose(rows)
+			requests := server.TestDatabaseAdmin.Reqs()
+			if len(requests) != 1 {
+				t.Fatalf("got %d admin requests, want 1", len(requests))
+			}
+			req, ok := requests[0].(*databasepb.UpdateDatabaseDdlRequest)
+			if !ok || len(req.Statements) != 1 || req.Statements[0] != tc.want {
+				t.Fatalf("unexpected DDL request: %v, want %q", requests[0], tc.want)
+			}
+		})
+	}
+}
+
 func TestMultipleDdlStatements(t *testing.T) {
 	t.Parallel()
 
