@@ -999,10 +999,20 @@ func (p *StatementParser) IsDropDatabaseStatement(sql string) bool {
 // Returns true and a slice containing the individual statements if the SQL string contains more
 // than one statement. The slice always contains more than one element.
 func (p *StatementParser) Split(sql string) (bool, []string, error) {
-	return p.split(sql, ';')
+	return p.split(sql, ';', false)
 }
 
-func (p *StatementParser) split(sql string, sep byte) (bool, []string, error) {
+// StripStatementTerminator removes the separator and trailing whitespace or comments
+// from a single statement. Leave multiple statements and malformed SQL unchanged.
+func (p *StatementParser) StripStatementTerminator(sql string) string {
+	_, statements, err := p.split(sql, ';', true)
+	if err == nil && len(statements) == 1 {
+		return statements[0]
+	}
+	return sql
+}
+
+func (p *StatementParser) split(sql string, sep byte, keepSingle bool) (bool, []string, error) {
 	// Return early if the string does not contain the separator.
 	firstIndex := strings.IndexByte(sql, sep)
 	if firstIndex == -1 {
@@ -1010,7 +1020,7 @@ func (p *StatementParser) split(sql string, sep byte) (bool, []string, error) {
 	}
 	tokens := []byte(sql)
 	// Also return early if it is a single statement that is just terminated by a semicolon.
-	if firstIndex == len(tokens)-1 {
+	if !keepSingle && firstIndex == len(tokens)-1 {
 		return false, nil, nil
 	}
 
@@ -1037,6 +1047,9 @@ func (p *StatementParser) split(sql string, sep byte) (bool, []string, error) {
 			parser.skipWhitespacesAndComments()
 			if parser.pos >= len(parser.sql) {
 				if len(res) == 1 {
+					if keepSingle {
+						return false, res, nil
+					}
 					return false, nil, nil
 				}
 				return true, res, nil

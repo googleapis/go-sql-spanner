@@ -1497,7 +1497,8 @@ func (c *conn) execContext(ctx context.Context, query string, statementInfo *par
 		if c.inTransaction() {
 			return nil, spanner.ToSpannerError(status.Errorf(codes.FailedPrecondition, "cannot execute DDL as part of a transaction"))
 		}
-		return c.execDDL(ctx, spanner.NewStatement(query))
+		// The database admin API expects DDL without a statement separator.
+		return c.execDDL(ctx, spanner.NewStatement(c.parser.StripStatementTerminator(query)))
 	}
 
 	ss, err := prepareSpannerStmt(c.state, c.parser, query, args)
