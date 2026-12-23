@@ -1672,3 +1672,248 @@ func TestPreparedStatement_ExecOptions_TooFewArgsAndNamedValidationCleanup(t *te
 		})
 	}
 }
+
+func TestPreparedStatement_DoesNotOverrideBeginReadWriteTransactionOptions(t *testing.T) {
+	t.Parallel()
+
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to open connection: %v", err)
+	}
+	defer silentClose(conn)
+
+	// Prepare a DML statement under default connection settings (InlinedBeginTransaction).
+	dmlStmt, err := conn.PrepareContext(ctx, testutil.UpdateBarSetFoo)
+	if err != nil {
+		t.Fatalf("PrepareContext failed: %v", err)
+	}
+	defer silentClose(dmlStmt)
+
+	// Start a read-write transaction on the same connection with ExplicitBeginTransaction and custom local options.
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		t.Fatalf("BEGIN failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "SET LOCAL begin_transaction_option = 'ExplicitBeginTransaction'"); err != nil {
+		t.Fatalf("SET LOCAL begin_transaction_option failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "SET LOCAL transaction_tag = 'rw_explicit_tag'"); err != nil {
+		t.Fatalf("SET LOCAL transaction_tag failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "SET LOCAL commit_priority = 'PRIORITY_HIGH'"); err != nil {
+		t.Fatalf("SET LOCAL commit_priority failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "SET LOCAL isolation_level = 'REPEATABLE_READ'"); err != nil {
+		t.Fatalf("SET LOCAL isolation_level failed: %v", err)
+	}
+	if _, err := dmlStmt.ExecContext(ctx); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		t.Fatalf("dmlStmt.ExecContext failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatalf("COMMIT failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	beginRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.BeginTransactionRequest{}))
+	if g, w := len(beginRequests), 1; g != w {
+		t.Fatalf("BeginTransactionRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	beginReq := beginRequests[0].(*spannerpb.BeginTransactionRequest)
+	if g, w := beginReq.GetRequestOptions().GetTransactionTag(), "rw_explicit_tag"; g != w {
+		t.Errorf("BeginTransactionRequest TransactionTag mismatch\nGot:  %q\nWant: %q", g, w)
+	}
+	if g, w := beginReq.GetOptions().GetIsolationLevel(), spannerpb.TransactionOptions_REPEATABLE_READ; g != w {
+		t.Errorf("BeginTransactionRequest IsolationLevel mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	commitRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.CommitRequest{}))
+	if g, w := len(commitRequests), 1; g != w {
+		t.Fatalf("CommitRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	commitReq := commitRequests[0].(*spannerpb.CommitRequest)
+	if g, w := commitReq.GetRequestOptions().GetPriority(), spannerpb.RequestOptions_PRIORITY_HIGH; g != w {
+		t.Errorf("CommitRequest Priority mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestPreparedStatement_DoesNotOverrideBeginReadOnlyTransactionStaleness(t *testing.T) {
+	t.Parallel()
+
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to open connection: %v", err)
+	}
+	defer silentClose(conn)
+
+	// Set connection-level read_only_staleness before PrepareContext.
+	if _, err := conn.ExecContext(ctx, "SET read_only_staleness = 'MAX_STALENESS 30s'"); err != nil {
+		t.Fatalf("SET read_only_staleness failed: %v", err)
+	}
+	queryStmt, err := conn.PrepareContext(ctx, testutil.SelectFooFromBar)
+	if err != nil {
+		t.Fatalf("PrepareContext failed: %v", err)
+	}
+	defer silentClose(queryStmt)
+
+	// Start a read-only transaction with ExactStaleness(5s) on the same connection.
+	if _, err := conn.ExecContext(ctx, "BEGIN TRANSACTION READ ONLY"); err != nil {
+		t.Fatalf("BEGIN TRANSACTION READ ONLY failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "SET LOCAL read_only_staleness = 'EXACT_STALENESS 5s'"); err != nil {
+		t.Fatalf("SET LOCAL read_only_staleness failed: %v", err)
+	}
+	rows, err := queryStmt.QueryContext(ctx)
+	if err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		t.Fatalf("queryStmt.QueryContext failed: %v", err)
+	}
+	if !rows.Next() {
+		_ = rows.Close()
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		t.Fatalf("expected row from queryStmt, got none (err=%v)", rows.Err())
+	}
+	_ = rows.Close()
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatalf("COMMIT failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	executeRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(executeRequests), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	roOpts := executeRequests[0].(*spannerpb.ExecuteSqlRequest).GetTransaction().GetBegin().GetReadOnly()
+	if roOpts == nil {
+		t.Fatalf("expected inline Begin ReadOnly transaction options, got nil")
+	}
+	if roOpts.GetExactStaleness() == nil || roOpts.GetExactStaleness().AsDuration() != 5*time.Second {
+		t.Errorf("ExactStaleness mismatch\nGot:  %v\nWant: 5s", roOpts.GetExactStaleness())
+	}
+}
+
+func TestPreparedStatement_DoesNotDuplicateDirectedReadOrFreezeAutoPartitionMode(t *testing.T) {
+	t.Parallel()
+
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+	ctx := context.Background()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to open connection: %v", err)
+	}
+	defer silentClose(conn)
+
+	directedRead := &spannerpb.DirectedReadOptions{
+		Replicas: &spannerpb.DirectedReadOptions_IncludeReplicas_{
+			IncludeReplicas: &spannerpb.DirectedReadOptions_IncludeReplicas{
+				ReplicaSelections: []*spannerpb.DirectedReadOptions_ReplicaSelection{
+					{Location: "us-east1", Type: spannerpb.DirectedReadOptions_ReplicaSelection_READ_ONLY},
+				},
+			},
+		},
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		return driverConn.(SpannerConn).SetDirectedReadOptions(directedRead)
+	}); err != nil {
+		t.Fatalf("SetDirectedReadOptions failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "SET auto_partition_mode = true"); err != nil {
+		t.Fatalf("SET auto_partition_mode = true failed: %v", err)
+	}
+
+	queryStmt, err := conn.PrepareContext(ctx, testutil.SelectFooFromBar)
+	if err != nil {
+		t.Fatalf("PrepareContext(SELECT) failed: %v", err)
+	}
+	defer silentClose(queryStmt)
+
+	showStmt, err := conn.PrepareContext(ctx, "SHOW VARIABLE directed_read")
+	if err != nil {
+		t.Fatalf("PrepareContext(SHOW) failed: %v", err)
+	}
+	defer silentClose(showStmt)
+
+	// Disabling auto_partition_mode after PrepareContext must take effect.
+	if _, err := conn.ExecContext(ctx, "SET auto_partition_mode = false"); err != nil {
+		t.Fatalf("SET auto_partition_mode = false failed: %v", err)
+	}
+
+	rows, err := queryStmt.QueryContext(ctx)
+	if err != nil {
+		t.Fatalf("queryStmt.QueryContext failed: %v", err)
+	}
+	if !rows.Next() {
+		_ = rows.Close()
+		t.Fatalf("expected row from queryStmt, got none (err=%v)", rows.Err())
+	}
+	_ = rows.Close()
+
+	var shownDR string
+	if err := showStmt.QueryRowContext(ctx).Scan(&shownDR); err != nil {
+		t.Fatalf("showStmt.QueryRowContext failed: %v", err)
+	}
+	if g, w := strings.Count(shownDR, "replica_selections"), 1; g != w {
+		t.Errorf("SHOW VARIABLE directed_read replica_selections count mismatch (got %q)\nGot:  %v\nWant: %v", shownDR, g, w)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	partitionRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.PartitionQueryRequest{}))
+	if g, w := len(partitionRequests), 0; g != w {
+		t.Errorf("PartitionQueryRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	executeRequests := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(executeRequests), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	reqDR := executeRequests[0].(*spannerpb.ExecuteSqlRequest).GetDirectedReadOptions()
+	if g, w := len(reqDR.GetIncludeReplicas().GetReplicaSelections()), 1; g != w {
+		t.Errorf("ExecuteSqlRequest DirectedReadOptions replica selection count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}
+
+func TestPreparedStatement_ExecOptionsQueryExcludeTxnFromChangeStreamsIgnored_MockServer(t *testing.T) {
+	t.Parallel()
+
+	// TODO: Read execution options from ConnectionState in stmt.ExecContext instead of merging into
+	// stmt.execOptions so QueryOptions.ExcludeTxnFromChangeStreams is routed onto TransactionOptions
+	// consistently with conn.ExecContext.
+	db, server, teardown := setupTestDBConnection(t)
+	defer teardown()
+	ctx := context.Background()
+
+	connection, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("failed to open connection: %v", err)
+	}
+	defer silentClose(connection)
+
+	preparedStmt, err := connection.PrepareContext(ctx, testutil.UpdateBarSetFoo)
+	if err != nil {
+		t.Fatalf("PrepareContext failed: %v", err)
+	}
+	defer silentClose(preparedStmt)
+	server.TestSpanner.DrainRequestsFromServer()
+
+	if _, err := preparedStmt.ExecContext(ctx, ExecOptions{
+		QueryOptions: spanner.QueryOptions{ExcludeTxnFromChangeStreams: true},
+	}); err != nil {
+		t.Fatalf("prepared ExecContext failed: %v", err)
+	}
+
+	requests := server.TestSpanner.DrainRequestsFromServer()
+	executeReqs := testutil.RequestsOfType(requests, reflect.TypeOf(&spannerpb.ExecuteSqlRequest{}))
+	if g, w := len(executeReqs), 1; g != w {
+		t.Fatalf("ExecuteSqlRequest count mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+	if g, w := executeReqs[0].(*spannerpb.ExecuteSqlRequest).GetTransaction().GetBegin().GetExcludeTxnFromChangeStreams(), false; g != w {
+		t.Errorf("ExcludeTxnFromChangeStreams mismatch\nGot:  %v\nWant: %v", g, w)
+	}
+}

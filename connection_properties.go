@@ -15,6 +15,7 @@
 package spannerdriver
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -135,7 +136,7 @@ var propertyReadLockMode = createConnectionProperty(
 		return spannerpb.TransactionOptions_ReadWrite_READ_LOCK_MODE_UNSPECIFIED, status.Errorf(codes.InvalidArgument, "unknown read lock mode: %v", value)
 	},
 )
-var propertyBeginTransactionOption = createConnectionProperty(
+var propertyBeginTransactionOption = createConnectionPropertyWithStatementScopePolicy(
 	"begin_transaction_option",
 	"BeginTransactionOption determines the default for how to begin transactions. "+
 		"The driver uses spanner.InlinedBeginTransaction by default for both read-only and read/write transactions.",
@@ -143,6 +144,7 @@ var propertyBeginTransactionOption = createConnectionProperty(
 	false,
 	[]spanner.BeginTransactionOption{spanner.InlinedBeginTransaction, spanner.ExplicitBeginTransaction},
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeAutocommitOnly,
 	func(value string) (spanner.BeginTransactionOption, error) {
 		return parseBeginTransactionOption(value)
 	},
@@ -158,22 +160,24 @@ var propertyAutocommitDmlMode = createConnectionProperty(
 		return parseAutocommitDmlMode(value)
 	},
 )
-var propertyRetryAbortsInternally = createConnectionProperty(
+var propertyRetryAbortsInternally = createConnectionPropertyWithStatementScopePolicy(
 	"retry_aborts_internally",
 	"Should the connection automatically retry Aborted errors (true/false).",
 	true,
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertBool,
 )
-var propertyReadOnlyStaleness = createConnectionProperty(
+var propertyReadOnlyStaleness = createConnectionPropertyWithStatementScopePolicy(
 	"read_only_staleness",
 	"The read-only staleness to use for read-only transactions and single-use queries.",
 	spanner.TimestampBound{},
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeAutocommitOnly,
 	connectionstate.ConvertReadOnlyStaleness,
 )
 var propertyDefaultSequenceKind = createConnectionProperty(
@@ -229,7 +233,7 @@ var propertyMaxPartitionedParallelism = createConnectionProperty(
 	connectionstate.ConvertInt,
 )
 
-var propertyAutoBatchDml = createConnectionProperty(
+var propertyAutoBatchDml = createConnectionPropertyWithStatementScopePolicy(
 	"auto_batch_dml",
 	"Automatically buffer DML statements that are executed on this connection and execute them as one batch "+
 		"when a non-DML statement is executed, or when the current transaction is committed. The update count that is "+
@@ -240,6 +244,7 @@ var propertyAutoBatchDml = createConnectionProperty(
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertBool,
 )
 var propertyAutoBatchDmlUpdateCount = createConnectionProperty(
@@ -254,7 +259,7 @@ var propertyAutoBatchDmlUpdateCount = createConnectionProperty(
 	connectionstate.ContextUser,
 	connectionstate.ConvertInt64,
 )
-var propertyAutoBatchDmlUpdateCountVerification = createConnectionProperty(
+var propertyAutoBatchDmlUpdateCountVerification = createConnectionPropertyWithStatementScopePolicy(
 	"auto_batch_dml_update_count_verification",
 	"The update count that is returned for DML statements that are buffered during an automatic DML batch is "+
 		"by default 1. This value can be changed by setting the connection variable auto_batch_dml_update_count. The "+
@@ -265,6 +270,7 @@ var propertyAutoBatchDmlUpdateCountVerification = createConnectionProperty(
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertBool,
 )
 var propertyRpcPriority = createConnectionProperty(
@@ -402,22 +408,24 @@ var propertyDDLAsyncWaitTimeout = createConnectionProperty(
 // Transaction connection properties.
 // ------------------------------------------------------------------------------------------------
 
-var propertyTransactionReadOnly = createConnectionProperty(
+var propertyTransactionReadOnly = createConnectionPropertyWithStatementScopePolicy(
 	"transaction_read_only",
 	"transaction_read_only is the default read-only mode for transactions on this connection.",
 	false,
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertBool,
 )
-var propertyTransactionDeferrable = createConnectionProperty(
+var propertyTransactionDeferrable = createConnectionPropertyWithStatementScopePolicy(
 	"transaction_deferrable",
 	"transaction_deferrable is a no-op on Spanner. It is defined in this driver for compatibility with PostgreSQL.",
 	false,
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertBool,
 )
 var propertyExcludeTxnFromChangeStreams = createConnectionProperty(
@@ -479,16 +487,17 @@ var propertyReturnCommitStats = createConnectionProperty(
 	connectionstate.ContextUser,
 	connectionstate.ConvertBool,
 )
-var propertyTransactionBatchReadOnly = createConnectionProperty(
+var propertyTransactionBatchReadOnly = createConnectionPropertyWithStatementScopePolicy(
 	"transaction_batch_read_only",
 	"transaction_batch_read_only indicates whether read-only transactions on this connection should use a batch read-only transaction.",
 	false,
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertBool,
 )
-var propertyTransactionTimeout = createConnectionProperty(
+var propertyTransactionTimeout = createConnectionPropertyWithStatementScopePolicy(
 	"transaction_timeout",
 	"The timeout to apply to all read/write transactions on this connection. "+
 		"Setting the timeout to zero means no timeout.",
@@ -496,6 +505,7 @@ var propertyTransactionTimeout = createConnectionProperty(
 	false,
 	nil,
 	connectionstate.ContextUser,
+	connectionstate.StatementScopeIgnored,
 	connectionstate.ConvertDuration,
 )
 
@@ -772,6 +782,31 @@ var propertyLastDDLOperationID = createReadOnlyConnectionProperty(
 	connectionstate.ContextUser,
 )
 
+// Internal-only connection properties used to store statement-scoped ExecOptions fields in ConnectionState.
+// These are not exposed to SQL SET/SHOW/RESET statements or DSN parameter extraction.
+var propertyDecodeOption = createInternalConnectionProperty("decode_option", DecodeOptionNormal)
+var propertyReturnResultSetMetadata = createInternalConnectionProperty("return_result_set_metadata", false)
+var propertyReturnResultSetStats = createInternalConnectionProperty("return_result_set_stats", false)
+var propertyDirectExecuteQuery = createInternalConnectionProperty("direct_execute_query", false)
+var propertyDirectExecuteContext = createInternalConnectionProperty[context.Context]("direct_execute_context", nil)
+var propertyQueryMetadata = createInternalConnectionProperty[*QueryMetadata]("query_metadata", nil)
+var propertyPartitionQuery = createInternalConnectionProperty("partition_query", false)
+var propertyPartitionBytes = createInternalConnectionProperty("partition_bytes", int64(0))
+var propertyExecutePartition = createInternalConnectionProperty("execute_partition", ExecutePartition{})
+var propertyQueryMode = createInternalConnectionProperty("query_mode", spannerpb.ExecuteSqlRequest_NORMAL)
+var propertyExecDataBoostEnabled = createInternalConnectionProperty("exec_data_boost_enabled", false)
+var propertyLastStatement = createInternalConnectionProperty("last_statement", false)
+var propertyExecQueryOptions = createInternalConnectionProperty[*spannerpb.ExecuteSqlRequest_QueryOptions]("exec_query_options", nil)
+
+func createInternalConnectionProperty[T comparable](name string, defaultValue T) *connectionstate.TypedConnectionProperty[T] {
+	prop, err := connectionstate.CreateInternalConnectionProperty(name, defaultValue)
+	if err != nil {
+		// Internal property names are compile-time constants that never fail validation.
+		return nil
+	}
+	return prop
+}
+
 // PostgreSQL compatibility connection properties (no-op or defaults for client library setup queries)
 var postgresConnectionProperties map[string]connectionstate.ConnectionProperty
 
@@ -830,6 +865,10 @@ func registerConnectionProperty[T comparable](prop *connectionstate.TypedConnect
 
 func createConnectionProperty[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context connectionstate.Context, converter func(value string) (T, error)) *connectionstate.TypedConnectionProperty[T] {
 	return registerConnectionProperty(connectionstate.CreateConnectionProperty(name, description, defaultValue, hasDefaultValue, validValues, context, converter))
+}
+
+func createConnectionPropertyWithStatementScopePolicy[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context connectionstate.Context, policy connectionstate.StatementScopePolicy, converter func(value string) (T, error)) *connectionstate.TypedConnectionProperty[T] {
+	return registerConnectionProperty(connectionstate.CreateConnectionPropertyWithStatementScopePolicy(name, description, defaultValue, hasDefaultValue, validValues, context, policy, converter))
 }
 
 func createSensitiveConnectionProperty[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context connectionstate.Context, converter func(value string) (T, error)) *connectionstate.TypedConnectionProperty[T] {

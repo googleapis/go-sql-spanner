@@ -1226,9 +1226,12 @@ func (tx *readWriteTransaction) runDmlBatch(ctx context.Context) (*result, error
 
 	var affected []int64
 	var err error
-	tx.conn.withBatchExecOptions(options, func() {
+	if applyErr := tx.conn.withBatchExecOptions(options, func() error {
 		affected, err = runBatchUpdate()
-	})
+		return nil
+	}); applyErr != nil {
+		return nil, applyErr
+	}
 
 	if retryAborts {
 		tx.statements = append(tx.statements, &retriableBatchUpdate{

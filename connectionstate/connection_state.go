@@ -89,7 +89,10 @@ type alias struct {
 	readOnly bool
 }
 
-var errNilConnectionState = status.Error(codes.InvalidArgument, "connection state is nil")
+var (
+	errNilConnectionState    = status.Error(codes.InvalidArgument, "connection state is nil")
+	errNilConnectionProperty = status.Error(codes.InvalidArgument, "connection property is nil")
+)
 
 // AddAlias adds a new alias for a connection property.
 func (cs *ConnectionState) AddAlias(name, target string, readOnly bool) {
@@ -336,8 +339,14 @@ func (cs *ConnectionState) FindProperty(extension, name string) (ConnectionPrope
 }
 
 func (cs *ConnectionState) findExistingPropertyValue(key string) ConnectionPropertyValue {
-	if val, ok := cs.statementScopedProperties[key]; ok {
-		return val
+	return cs.findPropertyValueInLayers(key, true)
+}
+
+func (cs *ConnectionState) findPropertyValueInLayers(key string, includeStatementScope bool) ConnectionPropertyValue {
+	if includeStatementScope {
+		if val, ok := cs.statementScopedProperties[key]; ok {
+			return val
+		}
 	}
 	if val, ok := cs.localProperties[key]; ok {
 		return val
@@ -441,6 +450,8 @@ func (cs *ConnectionState) Begin() error {
 // If the Type is TypeTransactional, then all pending state changes are committed.
 // If the Type is TypeNonTransactional, all state changes during the transaction have already been persisted during the
 // transaction.
+// Statement-scoped values are intentionally preserved across Commit and are cleared only by
+// ClearStatementScopedValues or Reset.
 func (cs *ConnectionState) Commit() error {
 	if cs == nil {
 		return errNilConnectionState
@@ -464,7 +475,6 @@ func (cs *ConnectionState) Commit() error {
 	}
 	cs.transactionProperties = nil
 	cs.localProperties = nil
-	cs.statementScopedProperties = nil
 	for key, value := range cs.properties {
 		if value.isRemoved() {
 			delete(cs.properties, key)
@@ -478,6 +488,8 @@ func (cs *ConnectionState) Commit() error {
 // If the Type is TypeTransactional, then all pending state changes are rolled back.
 // If the Type is TypeNonTransactional, all state changes during the transaction have already been persisted during the
 // transaction.
+// Statement-scoped values are intentionally preserved across Rollback and are cleared only by
+// ClearStatementScopedValues or Reset.
 func (cs *ConnectionState) Rollback() error {
 	if cs == nil {
 		return errNilConnectionState
@@ -489,7 +501,6 @@ func (cs *ConnectionState) Rollback() error {
 	cs.txState = TransactionStateIdle
 	cs.transactionProperties = nil
 	cs.localProperties = nil
-	cs.statementScopedProperties = nil
 	return nil
 }
 
@@ -500,6 +511,63 @@ func (cs *ConnectionState) ClearStatementScopedValues() {
 		return
 	}
 	cs.statementScopedProperties = nil
+}
+
+// HasStatementScopedValue reports whether an active, policy-permitted statement-scoped value is currently set for prop.
+func (cs *ConnectionState) HasStatementScopedValue(prop ConnectionProperty) bool {
+	if cs == nil || prop == nil {
+		return false
+	}
+	key := prop.Key()
+	if key == "" || !cs.allowsStatementScope(prop) {
+		return false
+	}
+	_, ok := cs.statementScopedProperties[key]
+	return ok
+}
+
+func (cs *ConnectionState) allowsStatementScope(property ConnectionProperty) bool {
+	switch property.StatementScopePolicy() {
+	case StatementScopeIgnored:
+		return false
+	case StatementScopeAutocommitOnly:
+		return !cs.inTransaction
+	default:
+		return true
+	}
+}
+
+// PushStatementScopedValues starts a nested statement-scoped frame so an inner execution step can
+// run without leaking overrides into, or inheriting unrelated overrides from, the enclosing call.
+// Use inherit=false when the inner step has its own independent options (for example, running or
+// starting a DML batch with the options supplied to START BATCH DML instead of the statement that
+// triggered the batch flush). Use inherit=true when the inner step should keep the enclosing call's
+// options while temporarily adding overrides for itself (for example, enabling auto-partition mode
+// while executing RUN PARTITIONED QUERY inside a multi-statement query).
+//
+// When inherit is false, statementScopedProperties is replaced with nil (an empty frame). When
+// inherit is true, it is replaced with a copy of the map and its property value wrappers via
+// copyPropertyMap. The returned restore function is idempotent and reverts
+// statementScopedProperties to its prior frame; nested restores must be called in
+// last-in-first-out order (for example, via defer).
+func (cs *ConnectionState) PushStatementScopedValues(inherit bool) func() {
+	if cs == nil {
+		return func() {}
+	}
+	prev := cs.statementScopedProperties
+	if inherit {
+		cs.statementScopedProperties = copyPropertyMap(prev)
+	} else {
+		cs.statementScopedProperties = nil
+	}
+	restored := false
+	return func() {
+		if restored {
+			return
+		}
+		restored = true
+		cs.statementScopedProperties = prev
+	}
 }
 
 // Snapshot returns a copy of ConnectionState with its active
@@ -569,7 +637,7 @@ func (cs *ConnectionState) Reset(context Context) error {
 }
 
 func (cs *ConnectionState) value(property ConnectionProperty, returnErrForUnknownProperty bool) (ConnectionPropertyValue, error) {
-	if val := cs.findExistingPropertyValue(property.Key()); val != nil {
+	if val := cs.findPropertyValueInLayers(property.Key(), cs.allowsStatementScope(property)); val != nil {
 		return valOrError(property, returnErrForUnknownProperty, val)
 	}
 	if returnErrForUnknownProperty {

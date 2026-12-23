@@ -44,6 +44,18 @@ func (c Context) String() string {
 	}
 }
 
+// StatementScopePolicy controls whether statement-scoped values apply when reading a ConnectionProperty.
+type StatementScopePolicy int
+
+const (
+	// StatementScopeAllowed applies statement-scoped values both in autocommit mode and inside transactions.
+	StatementScopeAllowed StatementScopePolicy = iota
+	// StatementScopeAutocommitOnly applies statement-scoped values only when not in a transaction.
+	StatementScopeAutocommitOnly
+	// StatementScopeIgnored always ignores statement-scoped values.
+	StatementScopeIgnored
+)
+
 // ConnectionProperty defines the public interface for connection properties.
 type ConnectionProperty interface {
 	// Key returns the unique key of the ConnectionProperty. This is equal to the name of the property for properties
@@ -52,6 +64,8 @@ type ConnectionProperty interface {
 	// Context returns the Context where the property is allowed to be updated (e.g. only at startup or during the
 	// lifetime of a connection).
 	Context() Context
+	// StatementScopePolicy reports when statement-scoped overrides are honored when reading this property.
+	StatementScopePolicy() StatementScopePolicy
 	// Internal indicates whether this property is internal to the driver and not exposed
 	// to SQL statements or DSN extraction.
 	Internal() bool
@@ -106,6 +120,14 @@ type ConnectionProperty interface {
 // for use by driver implementations at initialization time to define the properties that the driver supports.
 func CreateConnectionProperty[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context Context, converter func(value string) (T, error)) *TypedConnectionProperty[T] {
 	return CreateConnectionPropertyWithExtension("", name, description, defaultValue, hasDefaultValue, validValues, context, converter)
+}
+
+// CreateConnectionPropertyWithStatementScopePolicy creates a new ConnectionProperty with the given
+// StatementScopePolicy controlling when statement-scoped overrides are honored on read.
+func CreateConnectionPropertyWithStatementScopePolicy[T comparable](name, description string, defaultValue T, hasDefaultValue bool, validValues []T, context Context, policy StatementScopePolicy, converter func(value string) (T, error)) *TypedConnectionProperty[T] {
+	prop := CreateConnectionPropertyWithExtension("", name, description, defaultValue, hasDefaultValue, validValues, context, converter)
+	prop.statementScopePolicy = policy
+	return prop
 }
 
 // CreateReadOnlyConnectionProperty creates a new read-only ConnectionProperty with a specific type.
@@ -206,13 +228,21 @@ type TypedConnectionProperty[T comparable] struct {
 	// hasDefaultValue indicates whether this property has a default value that is different from the default that
 	// Spanner would otherwise use. Put another way: Should this default value be included in requests to Spanner,
 	// or should the field in the request be kept unset in order to let Spanner choose the default.
-	hasDefaultValue bool
-	validValues     []T
-	context         Context
-	sensitive       bool
-	converter       func(string) (T, error)
-	internal        bool
-	readOnly        bool
+	hasDefaultValue      bool
+	validValues          []T
+	context              Context
+	statementScopePolicy StatementScopePolicy
+	sensitive            bool
+	converter            func(string) (T, error)
+	internal             bool
+	readOnly             bool
+}
+
+func (p *TypedConnectionProperty[T]) StatementScopePolicy() StatementScopePolicy {
+	if p == nil {
+		return StatementScopeAllowed
+	}
+	return p.statementScopePolicy
 }
 
 func (p *TypedConnectionProperty[T]) Internal() bool {
@@ -232,6 +262,9 @@ func (p *TypedConnectionProperty[T]) String() string {
 }
 
 func (p *TypedConnectionProperty[T]) Key() string {
+	if p == nil {
+		return ""
+	}
 	return p.key
 }
 
@@ -290,6 +323,10 @@ func (p *TypedConnectionProperty[T]) GetValue(state *ConnectionState) (any, bool
 // GetValueOrDefault returns the current value of the property in the given ConnectionState.
 // It returns the default of the property if no value is found.
 func (p *TypedConnectionProperty[T]) GetValueOrDefault(state *ConnectionState) T {
+	if p == nil {
+		var zero T
+		return zero
+	}
 	if state == nil {
 		return p.defaultValue
 	}
@@ -321,7 +358,7 @@ func (p *TypedConnectionProperty[T]) GetSessionValueOrDefault(state *ConnectionS
 // The function returns the default value if the property exists, but there is no value for the property in the given
 // ConnectionState.
 func (p *TypedConnectionProperty[T]) GetConnectionPropertyValue(state *ConnectionState) ConnectionPropertyValue {
-	if state == nil {
+	if p == nil || state == nil {
 		return nil
 	}
 	value, _ := state.value(p /*returnErrForUnknownProperty=*/, false)
@@ -337,6 +374,10 @@ func (p *TypedConnectionProperty[T]) GetConnectionPropertyValue(state *Connectio
 // GetValueOrError returns the current value of the property in the given ConnectionState.
 // It returns an error if no value is found.
 func (p *TypedConnectionProperty[T]) GetValueOrError(state *ConnectionState) (T, bool, error) {
+	if p == nil {
+		var zero T
+		return zero, false, errNilConnectionProperty
+	}
 	if state == nil {
 		return p.zeroAndErr(errNilConnectionState)
 	}
@@ -354,6 +395,9 @@ func (p *TypedConnectionProperty[T]) GetValueOrError(state *ConnectionState) (T,
 }
 
 func (p *TypedConnectionProperty[T]) checkMutableInContext(context Context) error {
+	if p == nil {
+		return errNilConnectionProperty
+	}
 	if context >= ContextUser && p.sensitive {
 		return errCannotSetSensitiveProperty(p.key)
 	}
@@ -494,6 +538,9 @@ func (p *TypedConnectionProperty[T]) SetLocalDefaultValue(state *ConnectionState
 
 // SetStatementScopedDefaultValue implements ConnectionProperty.SetStatementScopedDefaultValue.
 func (p *TypedConnectionProperty[T]) SetStatementScopedDefaultValue(state *ConnectionState) error {
+	if p == nil {
+		return errNilConnectionProperty
+	}
 	if state == nil {
 		return errNilConnectionState
 	}
@@ -576,6 +623,9 @@ func (p *TypedConnectionProperty[T]) SetStatementScopedValue(state *ConnectionSt
 }
 
 func (p *TypedConnectionProperty[T]) setStatementScopedValue(state *ConnectionState, value T, setValueCommand setValueCommand) error {
+	if p == nil {
+		return errNilConnectionProperty
+	}
 	if state == nil {
 		return errNilConnectionState
 	}

@@ -343,12 +343,12 @@ func mergeQueryOptions(dest *spanner.QueryOptions, src *spanner.QueryOptions) {
 		if dest.Options != nil {
 			proto.Merge(dest.Options, src.Options)
 		} else {
-			dest.Options = src.Options
+			dest.Options = proto.CloneOf(src.Options)
 		}
 	}
 	if src.DirectedReadOptions != nil {
 		if dest.DirectedReadOptions == nil {
-			dest.DirectedReadOptions = src.DirectedReadOptions
+			dest.DirectedReadOptions = proto.CloneOf(src.DirectedReadOptions)
 		} else {
 			proto.Merge(dest.DirectedReadOptions, src.DirectedReadOptions)
 		}

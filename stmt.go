@@ -158,11 +158,12 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", s.numArgs, len(args))
 	}
 	execOptions := s.effectiveExecOptions(tempExecOptions)
-	cleanup, err := s.conn.applyStatementScopedValues(execOptions)
-	if err != nil {
-		return nil, s.conn.handleTxError(err)
+	if tempExecOptions != nil {
+		if err := s.conn.applyExecOptionsToState(tempExecOptions); err != nil {
+			return nil, s.conn.handleTxError(err)
+		}
+		defer s.conn.state.ClearStatementScopedValues()
 	}
-	defer cleanup()
 	res, err := s.conn.execParsed(ctx, s.query, s.parsedStatement, s.statementInfo, execOptions, args)
 	return res, checkAndEnrichError(s.conn.isPostgreSQL(), err)
 }
@@ -177,25 +178,17 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", s.numArgs, len(args))
 	}
 	execOptions := s.effectiveExecOptions(tempExecOptions)
-	cleanup, err := s.conn.applyStatementScopedValues(execOptions)
-	if err != nil {
-		return nil, s.conn.handleTxError(err)
+	if tempExecOptions != nil {
+		if err := s.conn.applyExecOptionsToState(tempExecOptions); err != nil {
+			return nil, s.conn.handleTxError(err)
+		}
+		defer s.conn.state.ClearStatementScopedValues()
 	}
-	defer cleanup()
 	rows, err := s.conn.queryParsed(ctx, s.query, s.parsedStatement, s.statementInfo, execOptions, args)
 	return rows, checkAndEnrichError(s.conn.isPostgreSQL(), err)
 }
 
 func (s *stmt) CheckNamedValue(value *driver.NamedValue) error {
-	if value == nil {
-		return nil
-	}
-	if _, ok := value.Value.(ExecOptions); ok {
-		return nil
-	}
-	if _, ok := value.Value.(*ExecOptions); ok {
-		return nil
-	}
 	return s.conn.CheckNamedValue(value)
 }
 

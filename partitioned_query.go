@@ -127,7 +127,7 @@ func (dest *ExecutePartition) merge(src *ExecutePartition) {
 	if src.PartitionedQuery != nil {
 		dest.PartitionedQuery = src.PartitionedQuery
 	}
-	if src.Index > 0 {
+	if src.Index != 0 {
 		dest.Index = src.Index
 	}
 }
