@@ -335,7 +335,12 @@ func (p *StatementParser) skipWhitespacesAndComments(sql []byte, pos int, skipPg
 				// This is a PostgreSQL hint, and we should not skip it.
 				break
 			}
-			pos = p.skipMultiLineComment(sql, pos)
+			end, closed := p.skipMultiLineComment(sql, pos)
+			if !closed {
+				// Leave the opening delimiter for the caller to report as invalid input.
+				break
+			}
+			pos = end
 		} else if !isSpace(c) {
 			break
 		} else {
@@ -371,7 +376,11 @@ func (p *StatementParser) skip(sql []byte, pos int) (int, error) {
 		return p.skipSingleLineComment(sql, pos+1), nil
 	} else if c == '/' && len(sql) > pos+1 && sql[pos+1] == '*' {
 		// This is a multi line comment starting with '/*'.
-		return p.skipMultiLineComment(sql, pos), nil
+		end, closed := p.skipMultiLineComment(sql, pos)
+		if !closed {
+			return end, spanner.ToSpannerError(status.Error(codes.InvalidArgument, "SQL statement contains an unclosed comment"))
+		}
+		return end, nil
 	} else if c == '$' && p.supportsDollarQuotedStrings() {
 		return p.skipDollarQuotedString(sql, pos)
 	}
@@ -407,36 +416,25 @@ func (p *StatementParser) skipSingleLineComment(sql []byte, pos int) int {
 	return min(pos+1, len(sql))
 }
 
-func (p *StatementParser) skipMultiLineComment(sql []byte, pos int) int {
-	// Skip '/*'.
-	pos = pos + 2
+// skipMultiLineComment returns the position after the comment and whether it was closed.
+func (p *StatementParser) skipMultiLineComment(sql []byte, pos int) (int, bool) {
+	pos += 2
 	level := 1
-	// Search for '*/' sequences. Depending on whether the dialect supports nested comments or not,
-	// the comment is considered terminated at either the first occurrence of '*/', or when we have
-	// seen as many '*/' as there have been occurrences of '/*'.
-	for pos < len(sql) {
-		if isMultibyte(sql[pos]) {
-			_, size := utf8.DecodeRune(sql[pos:])
-			pos += size
-			continue
-		}
-		if sql[pos] == '*' && len(sql) > pos+1 && sql[pos+1] == '/' {
-			if p.supportsNestedComments() {
-				level--
-				if level == 0 {
-					return pos + 2
-				}
-			} else {
-				return pos + 2
+	for pos+1 < len(sql) {
+		if sql[pos] == '*' && sql[pos+1] == '/' {
+			pos += 2
+			level--
+			if level == 0 {
+				return pos, true
 			}
-		} else if p.supportsNestedComments() {
-			if sql[pos] == '/' && len(sql) > pos+1 && sql[pos+1] == '*' {
-				level++
-			}
+		} else if p.supportsNestedComments() && sql[pos] == '/' && sql[pos+1] == '*' {
+			pos += 2
+			level++
+		} else {
+			pos++
 		}
-		pos++
 	}
-	return pos
+	return len(sql), false
 }
 
 // skipQuoted skips a quoted string at the given position in the sql string and
