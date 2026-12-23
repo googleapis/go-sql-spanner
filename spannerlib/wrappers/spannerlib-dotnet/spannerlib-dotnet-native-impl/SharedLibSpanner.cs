@@ -63,6 +63,22 @@ public class SharedLibSpanner : ISpannerLib
         }
     }
 
+    private static DisposableGoSlice CreateProtoSlice(IMessage? message)
+    {
+        if (message == null)
+        {
+            return DisposableGoSlice.Create(null);
+        }
+        var size = message.CalculateSize();
+        if (size == 0)
+        {
+            return DisposableGoSlice.Create(null);
+        }
+        var bytes = new byte[size];
+        message.WriteTo(bytes.AsSpan());
+        return DisposableGoSlice.Create(bytes);
+    }
+
     public Pool CreatePool(string connectionString)
     {
         using var handler = ExecuteLibraryFunction(() =>
@@ -91,13 +107,14 @@ public class SharedLibSpanner : ISpannerLib
     }
 
     public CommitResponse? WriteMutations(Connection connection,
-        BatchWriteRequest.Types.MutationGroup mutations)
+        BatchWriteRequest.Types.MutationGroup mutations, RequestOptions? requestOptions = null)
     {
         using var handler = ExecuteLibraryFunction(() =>
         {
-            var mutationsBytes = mutations.ToByteArray();
-            using var goMutations = DisposableGoSlice.Create(mutationsBytes);
-            return SpannerLib.WriteMutations(connection.Pool.Id, connection.Id, goMutations.GoSlice);
+            using var goMutations = CreateProtoSlice(mutations);
+            using var goRequestOptions = CreateProtoSlice(requestOptions);
+            return SpannerLib.WriteMutationsWithOptions(
+                connection.Pool.Id, connection.Id, goMutations.GoSlice, goRequestOptions.GoSlice);
         });
         if (handler.Length == 0)
         {
@@ -105,11 +122,12 @@ public class SharedLibSpanner : ISpannerLib
         }
         return CommitResponse.Parser.ParseFrom(handler.Value());
     }
-    
-    public async Task<CommitResponse?> WriteMutationsAsync(Connection connection,
-        BatchWriteRequest.Types.MutationGroup mutations, CancellationToken cancellationToken = default)
+
+    public Task<CommitResponse?> WriteMutationsAsync(Connection connection,
+        BatchWriteRequest.Types.MutationGroup mutations, RequestOptions? requestOptions = null,
+        CancellationToken cancellationToken = default)
     {
-        return await Task.Run(() => WriteMutations(connection, mutations), cancellationToken).ConfigureAwait(false);
+        return Task.Run(() => WriteMutations(connection, mutations, requestOptions), cancellationToken);
     }
 
     public Rows Execute(Connection connection, ExecuteSqlRequest statement, int prefetchRows = 0)
