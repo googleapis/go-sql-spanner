@@ -63,6 +63,22 @@ public class SharedLibSpanner : ISpannerLib
         }
     }
 
+    private static DisposableGoSlice CreateProtoSlice(IMessage? message)
+    {
+        if (message == null)
+        {
+            return DisposableGoSlice.Create(null);
+        }
+        var size = message.CalculateSize();
+        if (size == 0)
+        {
+            return DisposableGoSlice.Create(null);
+        }
+        var bytes = new byte[size];
+        message.WriteTo(bytes.AsSpan());
+        return DisposableGoSlice.Create(bytes);
+    }
+
     public Pool CreatePool(string connectionString)
     {
         using var handler = ExecuteLibraryFunction(() =>
@@ -216,20 +232,22 @@ public class SharedLibSpanner : ISpannerLib
         await Task.Run(() => CloseRows(rows), cancellationToken).ConfigureAwait(false);
     }
 
-    public void BeginTransaction(Connection connection, TransactionOptions transactionOptions)
+    public void BeginTransaction(Connection connection, TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null)
     {
-        using var handler = ExecuteLibraryFunction(() =>
+        ExecuteAndReleaseLibraryFunction(() =>
         {
-            var optionsBytes = transactionOptions.ToByteArray();
-            using var goOptions = DisposableGoSlice.Create(optionsBytes);
-            return SpannerLib.BeginTransaction(connection.Pool.Id, connection.Id, goOptions.GoSlice);
+            using var goTransactionOptions = CreateProtoSlice(transactionOptions);
+            using var goRequestOptions = CreateProtoSlice(requestOptions);
+            return SpannerLib.BeginTransactionWithOptions(
+                connection.Pool.Id, connection.Id, goTransactionOptions.GoSlice, goRequestOptions.GoSlice);
         });
     }
 
     public Task BeginTransactionAsync(Connection connection, TransactionOptions transactionOptions,
-        CancellationToken cancellationToken = default)
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default)
     {
-        return Task.Run(() => BeginTransaction(connection, transactionOptions), cancellationToken);
+        return Task.Run(() => BeginTransaction(connection, transactionOptions, requestOptions), cancellationToken);
     }
 
     public CommitResponse? Commit(Connection connection)

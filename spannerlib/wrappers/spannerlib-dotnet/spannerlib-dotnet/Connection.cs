@@ -38,11 +38,18 @@ public class Connection(Pool pool, long id) : AbstractLibObject(pool.Spanner, id
     /// The transaction options that will be used to create the transaction. The default is a read/write transaction.
     /// Explicitly set the ReadOnly transaction option to start a read-only transaction.
     /// </param>
-    public virtual void BeginTransaction(TransactionOptions transactionOptions)
+    /// <param name="requestOptions">
+    /// Optional request options for a read/write transaction. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used; <see cref="RequestOptions.RequestTag"/> is ignored.
+    /// <see cref="RequestOptions.Priority"/> sets the priority for the commit request only, not for queries or DML
+    /// statements in the transaction. Values set here override connection-level defaults for this transaction only.
+    /// Ignored for read-only transactions.
+    /// </param>
+    public virtual void BeginTransaction(TransactionOptions transactionOptions, RequestOptions? requestOptions = null)
     {
-        Spanner.BeginTransaction(this, transactionOptions);
+        Spanner.BeginTransaction(this, transactionOptions, requestOptions);
     }
-    
+
     /// <summary>
     /// Begins a new transaction on this connection. A connection can have at most one active transaction at any time.
     /// Calling this method does not immediately start the transaction on Spanner. Instead, the transaction is only
@@ -53,10 +60,18 @@ public class Connection(Pool pool, long id) : AbstractLibObject(pool.Spanner, id
     /// The transaction options that will be used to create the transaction. The default is a read/write transaction.
     /// Explicitly set the ReadOnly transaction option to start a read-only transaction.
     /// </param>
+    /// <param name="requestOptions">
+    /// Optional request options for a read/write transaction. Only <see cref="RequestOptions.TransactionTag"/> and
+    /// <see cref="RequestOptions.Priority"/> are used; <see cref="RequestOptions.RequestTag"/> is ignored.
+    /// <see cref="RequestOptions.Priority"/> sets the priority for the commit request only, not for queries or DML
+    /// statements in the transaction. Values set here override connection-level defaults for this transaction only.
+    /// Ignored for read-only transactions.
+    /// </param>
     /// <param name="cancellationToken">The cancellation token</param>
-    public virtual Task BeginTransactionAsync(TransactionOptions transactionOptions, CancellationToken cancellationToken = default)
+    public virtual Task BeginTransactionAsync(TransactionOptions transactionOptions,
+        RequestOptions? requestOptions = null, CancellationToken cancellationToken = default)
     {
-        return Spanner.BeginTransactionAsync(this, transactionOptions, cancellationToken);
+        return Spanner.BeginTransactionAsync(this, transactionOptions, requestOptions, cancellationToken);
     }
 
     /// <summary>
