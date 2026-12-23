@@ -130,6 +130,60 @@ func TestRows_Next(t *testing.T) {
 	}
 }
 
+func TestRows_Next_Interval(t *testing.T) {
+	interval, err := spanner.ParseInterval("P1Y2M3DT4H5M6.123456789S")
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := spanner.NullInterval{Interval: interval, Valid: true}
+	intervalType := &sppb.Type{Code: sppb.TypeCode_INTERVAL}
+	arrayType := &sppb.Type{Code: sppb.TypeCode_ARRAY, ArrayElementType: intervalType}
+	for _, tc := range []struct {
+		name   string
+		native bool
+		array  any
+	}{
+		{"nullable", false, []spanner.NullInterval{value, {}}},
+		{"native", true, []spanner.Interval{interval}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := &testIterator{
+				metadata: &sppb.ResultSetMetadata{
+					RowType: &sppb.StructType{Fields: []*sppb.StructType_Field{
+						{Name: "v", Type: intervalType},
+						{Name: "n", Type: intervalType},
+						{Name: "a", Type: arrayType},
+					}},
+				},
+				rows: []*spanner.Row{
+					newRow(t, []string{"v", "n", "a"}, []any{value, spanner.NullInterval{}, tc.array}),
+				},
+			}
+			r := rows{it: it, decodeToNativeArrays: tc.native}
+			dest := make([]driver.Value, 3)
+			if err := r.Next(dest); err != nil {
+				t.Fatal(err)
+			}
+			if dest[0] != value.String() || dest[1] != nil || !reflect.DeepEqual(dest[2], tc.array) {
+				t.Fatalf("got %v, want [%v nil %v]", dest, value, tc.array)
+			}
+			var scanned spanner.NullInterval
+			if err := scanned.Scan(dest[0]); err != nil {
+				t.Fatalf("failed to scan interval: %v", err)
+			}
+			if !reflect.DeepEqual(scanned, value) {
+				t.Errorf("scanned %v, want %v", scanned, value)
+			}
+			if err := scanned.Scan(dest[1]); err != nil {
+				t.Fatalf("failed to scan NULL interval: %v", err)
+			}
+			if scanned.Valid {
+				t.Errorf("scanning NULL did not clear the previous interval: %v", scanned)
+			}
+		})
+	}
+}
+
 func TestRows_Next_Unsupported(t *testing.T) {
 	unspecifiedType := &sppb.Type{Code: sppb.TypeCode_TYPE_CODE_UNSPECIFIED}
 

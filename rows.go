@@ -339,6 +339,16 @@ func (r *rows) Next(dest []driver.Value) error {
 				// nil we should return a NullJSON with valid=false.
 				dest[i] = v
 			}
+		case sppb.TypeCode_INTERVAL:
+			var v spanner.NullInterval
+			if err := row.Column(i, &v); err != nil {
+				return err
+			}
+			if v.Valid {
+				dest[i] = v.String()
+			} else {
+				dest[i] = nil
+			}
 		case sppb.TypeCode_UUID:
 			var v spanner.NullUUID
 			if err := row.Column(i, &v); err != nil {
@@ -479,6 +489,20 @@ func (r *rows) Next(dest []driver.Value) error {
 					dest[i] = v
 				} else {
 					var v []spanner.NullJSON
+					if err := row.Column(i, &v); err != nil {
+						return err
+					}
+					dest[i] = v
+				}
+			case sppb.TypeCode_INTERVAL:
+				if r.decodeToNativeArrays {
+					var v []spanner.Interval
+					if err := row.Column(i, &v); err != nil {
+						return err
+					}
+					dest[i] = v
+				} else {
+					var v []spanner.NullInterval
 					if err := row.Column(i, &v); err != nil {
 						return err
 					}
