@@ -482,7 +482,7 @@ func TestMemoryHygiene_SensitivePropertiesScrubbedFromConnection(t *testing.T) {
 
 	for _, cfg := range sensitiveConfigs {
 		sensitiveConnector, err := createConnector(&Driver{}, ConnectorConfig{
-			Host:     "localhost:9010",
+			Host:     "spanner.googleapis.com",
 			Project:  "test-project",
 			Instance: "test-instance",
 			Database: "test-database",
@@ -716,7 +716,7 @@ func TestSensitiveProperties_DSNRedactionAndLogger(t *testing.T) {
 		},
 		{
 			name: "PostgreSQL URL excludes fragment secrets",
-			dsn: "postgresql://localhost:5432/projects/p/instances/i/databases/d" +
+			dsn: "postgresql://localhost:5432/projects/p/instances/i/databases/d?sslmode=disable" +
 				"#credentials_json=SUPER_SECRET_PRIVATE_KEY",
 			wantSecrets: []string{"SUPER_SECRET_PRIVATE_KEY"},
 			wantString:  "localhost:5432/projects/p/instances/i/databases/d",

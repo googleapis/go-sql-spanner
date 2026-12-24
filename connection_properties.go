@@ -530,7 +530,10 @@ var propertyEndpoint = createConnectionProperty(
 	"The endpoint that the driver should connect to. The default is the default Spanner production endpoint "+
 		"when auto_config_emulator=false, and the default Spanner emulator endpoint (localhost:9010) when "+
 		"auto_config_emulator=true. This property takes precedence over any host name at the start of the "+
-		"connection string.",
+		"connection string. For authenticated connections, the endpoint must belong to the configured Google "+
+		"universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN) unless authority is "+
+		"set to a trusted Google domain; set use_plain_text=true, auto_config_emulator=true, type=OMNI, or "+
+		"SPANNER_EMULATOR_HOST for unauthenticated/Omni endpoints, or configure a custom endpoint via Configurator.",
 	"",
 	false,
 	nil,
@@ -541,7 +544,8 @@ var propertyAuthority = createConnectionProperty(
 	"authority",
 	"The expected server name in the TLS handshake. By default, the endpoint hostname is used. This option "+
 		"is useful when connecting to Spanner via Google Private Connect or other custom endpoints where the "+
-		"endpoint hostname does not match the server’s TLS certificate.",
+		"endpoint hostname does not match the server’s TLS certificate. For authenticated connections, authority "+
+		"must belong to the configured Google universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN).",
 	"",
 	false,
 	nil,

@@ -421,10 +421,19 @@ func CreateConnector(config ConnectorConfig) (driver.Connector, error) {
 type ConnectorConfig struct {
 	// Host is the Spanner host that the connector should connect to.
 	// Leave this empty to use the standard Spanner API endpoint.
+	// For authenticated connections, Host must belong to the configured Google
+	// universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN)
+	// unless Authority is set to a trusted Google domain. To connect to another
+	// endpoint without Google credentials, set use_plain_text=true, auto_config_emulator=true,
+	// type=OMNI, or SPANNER_EMULATOR_HOST. To configure a custom endpoint or
+	// universe domain programmatically, leave Host empty and pass
+	// option.WithEndpoint or option.WithUniverseDomain via Configurator.
 	Host string
 
-	// The expected server name in the TLS handshake.
+	// Authority is the expected server name in the TLS handshake.
 	// Leave this empty to use the endpoint hostname.
+	// For authenticated connections, Authority must belong to the configured Google
+	// universe domain (googleapis.com by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN).
 	Authority string
 
 	// Project, Instance, and Database identify the database that the connector
@@ -848,7 +857,10 @@ func resolveAndValidateCredentials(credentialsFile, credentialsJSON string) ([]o
 		if err != nil {
 			return nil, spanner.ToSpannerError(err)
 		}
-		return []option.ClientOption{option.WithAuthCredentialsFile(credType, credentialsFile)}, nil
+		// Pass the already-read and validated bytes rather than the file path so
+		// the underlying client does not re-read the file later without size bounds
+		// or credential type checks.
+		return []option.ClientOption{option.WithAuthCredentialsJSON(credType, data)}, nil
 	}
 	if credentialsJSON != "" {
 		data, err := decodeCredentialJSON(credentialsJSON)
@@ -874,21 +886,7 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 	state := createConfiguredConnectionState(initialPropertyValues)
 
 	assignPropertyValueIfExists(state, propertyEndpoint, &connectorConfig.Host)
-	if connectorConfig.Host != "" {
-		opts = append(opts, option.WithEndpoint(connectorConfig.Host))
-	}
 	assignPropertyValueIfExists(state, propertyAuthority, &connectorConfig.Authority)
-	if connectorConfig.Authority != "" {
-		opts = append(opts, option.WithGRPCDialOption(grpc.WithAuthority(connectorConfig.Authority)))
-	}
-	credOpts, err := resolveAndValidateCredentials(
-		propertyCredentials.GetValueOrDefault(state),
-		propertyCredentialsJson.GetValueOrDefault(state),
-	)
-	if err != nil {
-		return nil, err
-	}
-	opts = append(opts, credOpts...)
 	config := spanner.ClientConfig{
 		//lint:ignore SA1019 Needs a change that is backwards compatible
 		SessionPoolConfig: spanner.DefaultSessionPoolConfig,
@@ -907,12 +905,43 @@ func createConnector(d *Driver, connectorConfig ConnectorConfig) (*connector, er
 			config.Type = spanner.OMNI
 		}
 	}
-	if propertyUsePlainText.GetValueOrDefault(state) && config.Type != spanner.OMNI {
+	usePlainText := propertyUsePlainText.GetValueOrDefault(state)
+	shouldAutoConfigEmulator := propertyAutoConfigEmulator.GetValueOrDefault(state)
+	if usePlainText && config.Type != spanner.OMNI {
 		opts = append(opts,
 			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
 			option.WithoutAuthentication())
 		config.DisableNativeMetrics = true
 	}
+	if config.Type != spanner.OMNI && !usePlainText && !shouldAutoConfigEmulator {
+		if err := validateAuthenticatedEndpoint(connectorConfig.Host, connectorConfig.Authority); err != nil {
+			if os.Getenv("SPANNER_EMULATOR_HOST") == "" {
+				return nil, err
+			}
+			// The Spanner client always connects to the emulator without TLS or credentials.
+			// Lock those options in now so unsetting SPANNER_EMULATOR_HOST later cannot turn
+			// this connector into an authenticated connection to an unvalidated endpoint.
+			opts = append(opts,
+				option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+				option.WithoutAuthentication(),
+				internaloption.SkipDialSettingsValidation())
+			config.DisableNativeMetrics = true
+		}
+	}
+	if connectorConfig.Host != "" {
+		opts = append(opts, option.WithEndpoint(connectorConfig.Host))
+	}
+	if connectorConfig.Authority != "" {
+		opts = append(opts, option.WithGRPCDialOption(grpc.WithAuthority(connectorConfig.Authority)))
+	}
+	credOpts, err := resolveAndValidateCredentials(
+		propertyCredentials.GetValueOrDefault(state),
+		propertyCredentialsJson.GetValueOrDefault(state),
+	)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, credOpts...)
 	assignPropertyValueIfExists(state, propertyAutoBatchDml, &connectorConfig.AutoBatchDml)
 	assignPropertyValueIfExists(state, propertyAutoBatchDmlUpdateCount, &connectorConfig.AutoBatchDmlUpdateCount)
 	assignNegatedPropertyValueIfExists(state, propertyAutoBatchDmlUpdateCountVerification, &connectorConfig.DisableAutoBatchDmlUpdateCountVerification)
